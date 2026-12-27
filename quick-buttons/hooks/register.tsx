@@ -123,8 +123,8 @@ export function mergeCatalogs(layers: CatalogEntry[][]): CatalogEntry[] {
 
   const orderIds = new Set(orderRef.map(b => b.id))
   const result: CatalogEntry[] = []
-  for (const b of orderRef) {
-    const entry = byId.get(b.id)
+  for (const id of orderIds) {
+    const entry = byId.get(id)
     if (entry) result.push(entry)
   }
   for (const [id, entry] of byId) {
@@ -326,9 +326,7 @@ export interface UiStrings {
   buttons: string
   label: string
   sound: string
-  soundChime: string
-  soundNotification: string
-  soundStop: string
+  [key: `sound${string}`]: string | undefined
 }
 
 // Built-in strings are the fallback; locales.json overrides any field
@@ -451,15 +449,11 @@ interface SoundChoice {
 }
 
 function capitalize(name: string): string {
-  return name ? name[0].toUpperCase() + name.slice(1) : name
+  return name.charAt(0).toUpperCase() + name.slice(1)
 }
 
-function soundLabelKey(id: string): string {
-  return `sound${capitalize(id)}`
-}
-
-function soundLabel(id: string, ui: UiStrings): string {
-  const custom = (ui as unknown as Record<string, string | undefined>)[soundLabelKey(id)]
+export function soundLabel(id: string, ui: UiStrings): string {
+  const custom = ui[`sound${capitalize(id)}`]
   return typeof custom === 'string' && custom !== '' ? custom : capitalize(id)
 }
 
@@ -517,11 +511,7 @@ async function setSoundChoice($: EngineInterface, id: string): Promise<void> {
   await $.store.set('soundChoice', id)
 }
 
-// Resolve the stored choice against the assets that actually exist, so a
-// removed file degrades to the shipped default instead of silence.
-async function resolveSoundChoice($: EngineInterface): Promise<SoundChoice> {
-  const choices = await listSoundChoices($)
-  const want = (await read($, soundChoiceAtom)) ?? DEFAULT_SOUND_ID
+export function chooseSound(choices: SoundChoice[], want: string): SoundChoice | undefined {
   return choices.find(c => c.id === want) ?? choices.find(c => c.id === DEFAULT_SOUND_ID) ?? choices[0]
 }
 
@@ -670,10 +660,14 @@ export const register: Register = (on, options) => {
     if (!soundOn || e.agentId || e.isAborted || e.durationMs < SOUND_MIN_MS) {
       return next(e)
     }
-    const choice = await resolveSoundChoice($)
-    await playCompletionSound($, choice).catch(err => {
-      $.ui.toast(`quick-buttons: chime failed (${String(err)})`)
-    })
+    const choices = await listSoundChoices($)
+    const want = (await read($, soundChoiceAtom)) ?? DEFAULT_SOUND_ID
+    const choice = chooseSound(choices, want)
+    if (choice) {
+      await playCompletionSound($, choice).catch(err => {
+        $.ui.toast(`quick-buttons: chime failed (${String(err)})`)
+      })
+    }
     return next(e)
   })
 
@@ -775,7 +769,7 @@ export const register: Register = (on, options) => {
     // chosen id is resolved against what actually exists.
     const soundChoices = await listSoundChoices($)
     const wantSound = (await read($, soundChoiceAtom)) ?? DEFAULT_SOUND_ID
-    const chosenSound = soundChoices.find(c => c.id === wantSound)?.id ?? soundChoices[0]?.id ?? DEFAULT_SOUND_ID
+    const chosenSound = chooseSound(soundChoices, wantSound)
 
     const combined = { ...BUILTIN_UI, ...locales }
     const langOptions = Object.keys(combined).map(code => ({
@@ -853,24 +847,26 @@ export const register: Register = (on, options) => {
           </Button>
         </Box>
 
-        <Box flexDirection="column">
-          <Text dimColor bold>🔊 {ui.sound.toUpperCase()}</Text>
-          <Select
-            key="sound-choice"
-            label={ui.sound}
-            value={chosenSound}
-            options={soundChoices.map(c => ({ value: c.id, label: soundLabel(c.id, ui) }))}
-            onSelect={id => {
-              void (async () => {
-                await setSoundChoice($, id)
-                // Preview immediately, even with the sound toggled off —
-                // the point of picking is hearing what you get.
-                const picked = soundChoices.find(c => c.id === id)
-                if (picked) await playCompletionSound($, picked).catch(() => {})
-              })()
-            }}
-          />
-        </Box>
+        {chosenSound && (
+          <Box flexDirection="column">
+            <Text dimColor bold>🔊 {ui.sound.toUpperCase()}</Text>
+            <Select
+              key="sound-choice"
+              label={ui.sound}
+              value={chosenSound.id}
+              options={soundChoices.map(c => ({ value: c.id, label: soundLabel(c.id, ui) }))}
+              onSelect={id => {
+                void (async () => {
+                  await setSoundChoice($, id)
+                  // Preview immediately, even with the sound toggled off —
+                  // the point of picking is hearing what you get.
+                  const picked = soundChoices.find(c => c.id === id)
+                  if (picked) await playCompletionSound($, picked).catch(() => {})
+                })()
+              }}
+            />
+          </Box>
+        )}
 
         <Button key="close" variant="primary" label={ui.close} onPress={() => { void $.ui.close({ id: PANE }) }} />
         <Text dimColor>{ui.hint}</Text>

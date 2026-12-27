@@ -4,11 +4,14 @@ import type { EngineInterface } from 'claude-code'
 import {
   applyProjectCommandGate,
   buttonsFor,
+  chooseSound,
   commandOrigins,
   listSoundChoices,
   mergeCatalogs,
   normalizeCatalog,
   projectCommandExists,
+  soundLabel,
+  uiStringsFor,
   type CatalogEntry,
 } from './register'
 
@@ -167,6 +170,19 @@ test('mergeCatalogs: a layer can reorder existing buttons', () => {
   expect(mergeCatalogs([base, reordered]).map(b => b.id)).toEqual(['b', 'a'])
 })
 
+test('mergeCatalogs: repeated ids keep first position and merge later fields', () => {
+  const base = normalizeCatalog([{ id: 'a' }, { id: 'b', titles: { ru: 'Б' } }, { id: 'c' }])
+  const top = normalizeCatalog([{ id: 'b', title: 'First' }, { id: 'a' }, { id: 'b', title: 'Last' }])
+  const merged = mergeCatalogs([base, top])
+  expect(merged.map(b => b.id)).toEqual(['b', 'a', 'c'])
+  expect(merged[0]).toMatchObject({ title: 'Last', titles: { ru: 'Б' } })
+})
+
+test('commandOrigins: a trailing reorder cannot undo a project override', () => {
+  const entries = normalizeCatalog([{ id: 'b', title: 'Changed' }, { id: 'b' }])
+  expect(commandOrigins([{ trust: 'project', entries }]).get('b')).toBe('project')
+})
+
 test('mergeCatalogs: empty layers are skipped', () => {
   const base = normalizeCatalog([{ id: 'da', title: 'yes' }])
   expect(mergeCatalogs([[], base, []]).map(b => b.id)).toEqual(['da'])
@@ -214,6 +230,27 @@ test('buttonsFor: an entry with no title and no lower layer falls back to the id
   expect(buttonsFor(cat, 'en', {})).toEqual([
     { id: 'solo', kind: 'prompt', label: 'solo', submit: 'solo' },
   ])
+})
+
+test('soundLabel: custom translations override the capitalized file stem', () => {
+  expect(soundLabel('bell', uiStringsFor(undefined, 'en'))).toBe('Bell')
+  expect(soundLabel('bell', uiStringsFor({ en: { soundBell: 'Ring' } }, 'en'))).toBe('Ring')
+  expect(soundLabel('bell', uiStringsFor({ en: { soundBell: '' } }, 'en'))).toBe('Bell')
+})
+
+test('chooseSound: an empty or filtered listing has no playable choice', async () => {
+  expect(chooseSound([], 'stop')).toBeUndefined()
+  const filtered = await listSoundChoices(fakeEngine(['x.txt']))
+  expect(chooseSound(filtered, 'stop')).toBeUndefined()
+})
+
+test('chooseSound: prefer the saved id, then chime, then the first available sound', () => {
+  const bell = { id: 'bell', file: 'assets/bell.wav' }
+  const chime = { id: 'chime', file: 'assets/chime.wav' }
+  const stop = { id: 'stop', file: 'assets/stop.mp3' }
+  expect(chooseSound([bell, chime, stop], 'stop')).toEqual(stop)
+  expect(chooseSound([bell, chime, stop], 'missing')).toEqual(chime)
+  expect(chooseSound([bell], 'missing')).toEqual(bell)
 })
 
 test('listSoundChoices: audio files become choices, default chime first', async () => {

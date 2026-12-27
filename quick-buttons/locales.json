@@ -15,6 +15,7 @@
     "settings": "ajustes",
     "hint": "Esc — cerrar · Tab/clic — alternar",
     "buttons": "botones",
+    "sound": "sonido",
     "soundChime": "timbre",
     "soundNotification": "notificación",
     "soundStop": "stop"
@@ -28,6 +29,7 @@
     "settings": "réglages",
     "hint": "Échap — fermer · Tab/clic — basculer",
     "buttons": "boutons",
+    "sound": "son",
     "soundChime": "carillon",
     "soundNotification": "notification",
     "soundStop": "stop"
