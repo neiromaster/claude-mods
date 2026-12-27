@@ -1,0 +1,15 @@
+{
+  "name": "claude-mods-checks",
+  "private": true,
+  "scripts": {
+    "check": "node --test scripts/*.test.mjs && node scripts/check.mjs"
+  },
+  "engines": { "node": "24.x" },
+  "devDependencies": {
+    "@anthropic-ai/claude-code": "2.1.358",
+    "ajv": "8.20.0"
+  },
+  "allowScripts": {
+    "@anthropic-ai/claude-code@2.1.358": true
+  }
+}
