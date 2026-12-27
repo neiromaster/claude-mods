@@ -18,7 +18,23 @@
     "sound": "sonido",
     "soundChime": "timbre",
     "soundNotification": "notificación",
-    "soundStop": "stop"
+    "soundStop": "stop",
+    "permissionTitle": "Botón del proyecto",
+    "sendAsUser": "Enviar en tu nombre",
+    "commandWarning": "El motor puede ejecutar un comando personal del mismo nombre.",
+    "sendOnce": "Enviar una vez",
+    "runOnce": "Ejecutar una vez",
+    "remember": "Enviar y recordar",
+    "cancel": "Cancelar",
+    "changed": "Acción modificada. Pulsa de nuevo.",
+    "blocked": "No se puede verificar el comando",
+    "failed": "Error de acción",
+    "notSaved": "Permiso no guardado",
+    "approvals": "Permisos del proyecto",
+    "resetProject": "Restablecer este proyecto",
+    "resetAll": "Borrar todos los permisos",
+    "confirmReset": "Confirmar para todos los proyectos",
+    "resetFailed": "Error al restablecer. Reintenta."
   },
   "fr": {
     "label": "Français",
@@ -32,6 +48,22 @@
     "sound": "son",
     "soundChime": "carillon",
     "soundNotification": "notification",
-    "soundStop": "stop"
+    "soundStop": "stop",
+    "permissionTitle": "Bouton du projet",
+    "sendAsUser": "Envoyer en votre nom",
+    "commandWarning": "Le moteur peut lancer une commande personnelle du même nom.",
+    "sendOnce": "Envoyer une fois",
+    "runOnce": "Exécuter une fois",
+    "remember": "Envoyer et mémoriser",
+    "cancel": "Annuler",
+    "changed": "Action modifiée. Cliquez à nouveau.",
+    "blocked": "Commande non vérifiable",
+    "failed": "Échec de l’action",
+    "notSaved": "Autorisation non enregistrée",
+    "approvals": "Autorisations du projet",
+    "resetProject": "Réinitialiser ce projet",
+    "resetAll": "Révoquer toutes les autorisations",
+    "confirmReset": "Confirmer pour tous les projets",
+    "resetFailed": "Échec de la réinitialisation. Réessayez."
   }
 }

@@ -43,6 +43,22 @@
           "type": "string",
           "description": "Header of the buttons section."
         },
+        "permissionTitle": { "type": "string" },
+        "sendAsUser": { "type": "string" },
+        "commandWarning": { "type": "string" },
+        "sendOnce": { "type": "string" },
+        "runOnce": { "type": "string" },
+        "remember": { "type": "string" },
+        "cancel": { "type": "string" },
+        "changed": { "type": "string" },
+        "blocked": { "type": "string" },
+        "failed": { "type": "string" },
+        "notSaved": { "type": "string" },
+        "approvals": { "type": "string" },
+        "resetProject": { "type": "string" },
+        "resetAll": { "type": "string" },
+        "confirmReset": { "type": "string" },
+        "resetFailed": { "type": "string" },
         "sound": {
           "type": "string",
           "description": "Label of the sound toggle."
