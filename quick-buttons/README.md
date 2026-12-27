@@ -1,7 +1,7 @@
 # quick-buttons
 
 A Claude Code mod that draws quick prompt buttons in the band directly above
-the prompt input. Pressing a button submits its text as the user's own words
+the prompt input. A text button submits its approved text as the user's own words
 (`$.prompt.submit` with `asUser: true`); if a turn is running, the message is
 queued and sent once the session is idle. A ⚙ button opens a settings pane,
 and a completion chime plays when a turn finishes.
@@ -43,18 +43,54 @@ and append new ids. Missing files are skipped; if no layer provides anything,
 no buttons are drawn at all. `buttons.schema.json` gives editors validation
 and autocomplete — point `$schema` at it from any of the files.
 
-**Command trust.** Shipped and global buttons may point at any command. A
-command set by the *project* layer (`.claude/quick-buttons.json`, shareable
-with the repo) only dispatches when it resolves to a command the project
-itself defines (`.claude/commands/<name>.md`, a `<name>/` directory holding
-`.md` files, or `.claude/skills/<name>/SKILL.md`); otherwise the button
-degrades to a plain prompt submit. Project-layer buttons that only *reorder*
-shipped or global buttons — id-only entries — keep their inherited commands;
-any project entry that overrides a field (label, text, command) must have its
-command defined in the project itself, so a repo cannot relabel a global
-command button into something misleading and keep its dispatch. A repo can
-still point a button at a command it defines itself — that is the standard
-project-trust boundary, the same as running any project slash command.
+### Project button permissions
+
+Shipped and global buttons still run in one click. A project that only reorders
+an existing button by ID keeps that behavior. A new project ID or any project
+override (including a label or translation) requires confirmation. A later
+ID-only entry cannot undo an override. The settings button stays built in.
+
+The confirmation pane shows the project file, ID, label and exact message or
+command. Quotes and escape sequences make control characters visible; they
+are not added to the message. Scroll to read long values. Cancel or close the
+pane to do nothing. If the action changes before confirmation, click again.
+
+- **Send once** submits the displayed text as you. **Send and remember**
+  approves only that button. A different path, any change to the project file
+  (even whitespace), or a change to the effective label or text requires a
+  new approval. Changing the file invalidates every button in it.
+- **Run once** is the only option for eligible project commands. Claude Code
+  2.1.358 reports personal and project commands as `user`. It may choose a
+  personal command with the same name. The preview covers the invocation,
+  not what the command does. If in doubt, cancel.
+
+A project command needs one exact `user` entry in the command list and one
+regular, non-linked `.claude/commands/<name>.md` or
+`.claude/skills/<name>/SKILL.md` under the session root. Use a bare name
+(letters A–Z or a–z, digits, `_`, `-`, `.` except `.` or `..`) followed by
+optional space-separated arguments. A `project:` prefix or a directory of
+Markdown files no longer qualifies. A failed check blocks the action instead
+of sending the fallback text. These rules also apply to inherited commands
+whose buttons the project changes.
+
+### Managing approvals
+
+Open ⚙ or `/buttons-config` to see the current project count, reset this
+project or reset all projects (with confirmation). The mod stores button IDs,
+SHA-256 fingerprints and timestamps in its own local store, not raw paths or
+prompts. Each approval expires after 90 days without use. A daily sweep at
+session start removes expired entries without scanning project directories.
+The store retains up to 100 recently used projects and 256 KiB of approval
+data, dropping old approvals first.
+
+An identical file restored at the same path can match an existing approval
+if the mod never saw it disappear. A reset is durable only after a successful
+write. If it fails, automatic approvals are suspended in this session; retry
+the reset, since other sessions or a restart can still see the old record.
+A reset cannot recall a message already sent. If saving fails, the confirmed
+message is sent once without automatic retries.
+
+### Button fields
 
 Each entry: `id`, optional `title` (fallback label), `titles` (per-language labels,
 e.g. `{ "ru": "да", "es": "sí" }`), and how pressing submits:

@@ -25,7 +25,7 @@ export interface HudButton {
 }
 
 // Strict normalization: invalid entries are dropped, unknown fields are stripped.
-export function normalizeCatalog(raw: unknown): CatalogEntry[] {
+export function normalizeCatalog(raw: unknown, project = false): CatalogEntry[] {
   if (!Array.isArray(raw)) return []
   const out: CatalogEntry[] = []
   for (const item of raw) {
@@ -56,7 +56,10 @@ export function normalizeCatalog(raw: unknown): CatalogEntry[] {
               ),
             ) as Record<string, string>)
           : undefined,
-      command: typeof o.command === 'string' && o.command !== '' ? o.command : undefined,
+      // An explicit but invalid project command is a blocked action, not
+      // a reorder or permission to fall back to an inherited action.
+      command: typeof o.command === 'string' && o.command !== '' ? o.command
+        : project && 'command' in o ? '' : undefined,
     })
   }
   return out
@@ -138,13 +141,8 @@ export function mergeCatalogs(layers: CatalogEntry[][]): CatalogEntry[] {
 export type CommandTrust = 'trusted' | 'project'
 export type CatalogLayer = { trust: CommandTrust; entries: CatalogEntry[] }
 
-export function resolveCatalog(
-  layers: CatalogLayer[],
-  exists: (name: string) => Promise<boolean>,
-): Promise<CatalogEntry[]> {
-  const merged = mergeCatalogs(layers.map(layer => layer.entries))
-  // Only the original layers distinguish a pure reorder from a project override.
-  return applyProjectCommandGate(merged, commandOrigins(layers), exists)
+export function resolveCatalog(layers: CatalogLayer[]) {
+  return { entries: mergeCatalogs(layers.map(l => l.entries)), project: projectIds(layers) }
 }
 
 // A layer entry that carries no payload of its own: a pure reorder entry.
@@ -159,37 +157,301 @@ function isPureReorder(b: CatalogEntry): boolean {
   )
 }
 
-// Which ids had their command set (or kept) by a restricted (project) layer.
-// A pure id-only reorder entry inherits whatever it inherits without changing
-// the origin. But a project entry that *overrides any other field* while
-// leaving the command inherited is a definition too: relabelling a global
-// command button must not preserve the inherited dispatch authority, so the
-// id is marked project and its command has to resolve in the project itself.
-export function commandOrigins(layers: CatalogLayer[]): Map<string, CommandTrust> {
-  const origins = new Map<string, CommandTrust>()
-  for (const { trust, entries } of layers) {
-    if (trust !== 'project') continue
-    for (const b of entries) {
-      if (b.command !== undefined || !isPureReorder(b)) origins.set(b.id, 'project')
+export function projectIds(layers: CatalogLayer[]): Set<string> {
+  const trusted = new Set<string>()
+  const project = new Set<string>()
+  for (const layer of layers) {
+    for (const entry of layer.entries) {
+      if (layer.trust === 'trusted') trusted.add(entry.id)
+      else if (!trusted.has(entry.id) || !isPureReorder(entry)) project.add(entry.id)
     }
   }
-  return origins
+  project.delete('settings')
+  return project
 }
 
-export async function applyProjectCommandGate(
-  entries: CatalogEntry[],
-  origins: Map<string, CommandTrust>,
-  exists: (name: string) => Promise<boolean>,
-): Promise<CatalogEntry[]> {
-  const result: CatalogEntry[] = []
-  for (const b of entries) {
-    if (origins.get(b.id) === 'project' && b.command !== undefined && !(await exists(b.command))) {
-      result.push({ ...b, command: undefined })
-    } else {
-      result.push(b)
+type CatalogSnapshot = {
+  path: string
+  bytes: string
+  status: 'present' | 'invalid' | 'absent' | 'unknown'
+  entries: CatalogEntry[]
+  project: Set<string>
+}
+type Action = { id: string; label: string; project: boolean } & (
+  | { kind: 'command'; raw: string; text?: never }
+  | { kind: 'text'; text: string; raw?: never }
+)
+
+export function actionFor(snapshot: CatalogSnapshot, id: string, lang: string): Action | undefined {
+  const entry = snapshot.entries.find(b => b.id === id)
+  if (!entry || id === 'settings') return undefined
+  const button = buttonsFor([entry], lang, undefined)[0]!
+  const common = { id, label: button.label, project: snapshot.project.has(id) }
+  return entry.command !== undefined ? { ...common, kind: 'command', raw: entry.command }
+    : { ...common, kind: 'text', text: button.submit }
+}
+
+function decodeBytes(bytes: string): Uint8Array {
+  const binary = atob(bytes)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
+  return out
+}
+
+function projectRoot(cwd?: string): string {
+  if (!cwd || !/^(?:\/|[A-Za-z]:[\\/])/.test(cwd)) return ''
+  const path = cwd.startsWith('/') ? cwd : cwd.replace(/\\/g, '/')
+  if (path.split('/').some(s => s === '.' || s === '..')) return ''
+  return path.replace(/\/+$/, '') + '/.claude'
+}
+
+export async function readSnapshot($: EngineInterface, cwd?: string): Promise<CatalogSnapshot> {
+  const layers: CatalogLayer[] = []
+  const home = await homeDir($)
+  const paths = [`${$.plugin.root}/buttons.json`]
+  if (home) paths.push(`${home}/.claude/quick-buttons.buttons.json`)
+  for (const path of paths) layers.push({ trust: 'trusted', entries: await readCatalog($, path) })
+  const root = projectRoot(cwd)
+  const path = root ? `${root}/quick-buttons.json` : ''
+  let status: CatalogSnapshot['status'] = 'unknown'
+  let bytes = ''
+  if (path) {
+    try {
+      bytes = (await $.fs.read(path, { as: 'bytes' })).base64
+      status = 'invalid'
+      const raw = JSON.parse(new TextDecoder().decode(decodeBytes(bytes)))
+      if (Array.isArray(raw?.buttons)) {
+        layers.push({ trust: 'project', entries: normalizeCatalog(raw.buttons, true) })
+        status = 'present'
+      }
+    } catch (error) {
+      if (status === 'unknown' && /\bENOENT\b/.test(String(error))) status = 'absent'
     }
   }
-  return result
+  return { path, status, bytes, ...resolveCatalog(layers) }
+}
+
+type CommandDecision = { kind: 'blocked'; bytes?: never } |
+  { kind: 'once'; name: string; args: string; path: string; bytes: string }
+
+// The registry groups personal and project commands under 'user'. Even an
+// exact match plus a project file cannot authorize unattended dispatch.
+export async function checkCommand($: EngineInterface, cwd: string | undefined, raw: string): Promise<CommandDecision> {
+  const blocked = { kind: 'blocked' } as const
+  const root = projectRoot(cwd)
+  const match = /^([\w.-]+)(?: ([^\r\n\0]*))?$/.exec(raw)
+  if (!cwd || !root || !match || match[0] !== raw) return blocked
+  const name = match[1]!
+  if (name === '.' || name === '..') return blocked
+  try {
+    const commands = (await $.command.list()).filter(c => c.name === name)
+    if (commands.length !== 1 || commands[0]!.source !== 'user') return blocked
+    const dir = await $.fs.stat(cwd, { resolve: true })
+    if (dir.kind !== 'dir' || !dir.realPath) return blocked
+    const resolved = projectRoot(dir.realPath)
+    if (!resolved) return blocked
+    let path: string | undefined
+    for (const suffix of [`/commands/${name}.md`, `/skills/${name}/SKILL.md`]) {
+      try {
+        const info = await $.fs.stat(root + suffix, { resolve: true })
+        if (path || info.kind !== 'file' || info.isLink !== false ||
+            info.realPath?.replace(/\\/g, '/') !== resolved + suffix) return blocked
+        path = root + suffix
+      } catch (error) {
+        if (!/^(?:Error: )?ENOENT\b/.test(String(error))) return blocked
+      }
+    }
+    if (!path) return blocked
+    const { base64 } = await $.fs.read(path, { as: 'bytes' })
+    if (typeof base64 !== 'string') return blocked
+    return { kind: 'once', name, args: match[2] ?? '', path, bytes: base64 }
+  } catch {
+    return blocked
+  }
+}
+
+// ---- Per-button approvals. No prompt or project path is persisted. ----
+const PERMISSIONS = 'buttonPermissions.v1'
+const DAY = 86400000
+const LIMIT = 256 * 1024
+export type GrantKey = { pathDigest: string; fileDigest: string; id: string; actionDigest: string }
+type Grant = Pick<GrantKey, 'id' | 'actionDigest'> & { lastUsedAt: number }
+type Project = Pick<GrantKey, 'pathDigest' | 'fileDigest'> & { grants: Grant[] }
+type Book = { version: 1; generation: number; lastSweepAt: number; projects: Project[] }
+type Operation =
+  | { kind: 'use'; key: GrantKey }
+  | { kind: 'save'; key: GrantKey; generation: number }
+  | { kind: 'reset'; pathDigest?: string }
+  | { kind: 'observe'; pathDigest: string; fileDigest?: string; changed: boolean }
+  | { kind: 'sweep' } | { kind: 'inspect' }
+type Outcome = { kind: 'hit' | 'miss' | 'saved' | 'revoked' | 'stale' | 'unavailable'; generation: number }
+
+async function sha(data: string | Uint8Array): Promise<string> {
+  const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function actionHash(action: Extract<Action, { kind: 'text' }>) {
+  return sha(JSON.stringify([1, action.kind, action.label, action.text]))
+}
+
+export async function fingerprint(snapshot: CatalogSnapshot, action: Action): Promise<GrantKey | undefined> {
+  // 2.1.358 has no verified project command identity. Never mint a command grant.
+  if (!action.project || action.kind !== 'text' || !snapshot.path || snapshot.status !== 'present') return
+  try {
+    return {
+      id: action.id,
+      pathDigest: await sha(snapshot.path),
+      fileDigest: await sha(decodeBytes(snapshot.bytes)),
+      actionDigest: await actionHash(action),
+    }
+  } catch { return undefined }
+}
+
+function emptyBook(): Book {
+  return { version: 1, generation: 0, lastSweepAt: 0, projects: [] }
+}
+
+function parseBook(value: unknown): Book {
+  if (value === undefined) return emptyBook()
+  const book = JSON.parse(JSON.stringify(value)) as Book
+  const digest = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)
+  const stamp = (v: number) => Number.isSafeInteger(v) && v >= 0
+  if (book?.version !== 1 || !stamp(book.generation) || !stamp(book.lastSweepAt) ||
+      !Array.isArray(book.projects) || book.projects.length > 100) throw Error('Invalid approvals')
+  const paths = new Set<string>()
+  for (const p of book.projects) {
+    if (!digest(p.pathDigest) || !digest(p.fileDigest) || paths.has(p.pathDigest) ||
+        !Array.isArray(p.grants)) throw Error('Invalid project')
+    paths.add(p.pathDigest)
+    const ids = new Set<string>()
+    for (const g of p.grants) {
+      if (typeof g.id !== 'string' || !g.id || ids.has(g.id) || !digest(g.actionDigest) ||
+          !stamp(g.lastUsedAt)) throw Error('Invalid approval')
+      ids.add(g.id)
+    }
+  }
+  return book
+}
+
+function active(g: Grant, now: number): boolean {
+  return g.lastUsedAt <= now && now - g.lastUsedAt < 90 * DAY
+}
+
+function lookup(book: Book, key: GrantKey, now: number): Grant | undefined {
+  const p = book.projects.find(p => p.pathDigest === key.pathDigest && p.fileDigest === key.fileDigest)
+  return p?.grants.find(g => g.id === key.id && g.actionDigest === key.actionDigest && active(g, now))
+}
+
+export async function countCurrent($: EngineInterface, keys: GrantKey[], now: number): Promise<number> {
+  const { value } = await $.store.get(PERMISSIONS, { isVersioned: true })
+  const book = parseBook(value)
+  return keys.filter(k => lookup(book, k, now)).length
+}
+
+function prune(book: Book, now: number) {
+  for (const p of book.projects) p.grants = p.grants.filter(g => active(g, now))
+  book.projects = book.projects.filter(p => p.grants.length)
+}
+
+function bound(book: Book) {
+  const latest = (p: Project) => Math.max(...p.grants.map(g => g.lastUsedAt))
+  if (book.projects.length > 100) {
+    book.projects.sort((a, b) => latest(a) - latest(b))
+    book.projects.shift()
+  }
+  const size = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).length
+  let excess = size(book) - LIMIT
+  if (excess <= 0) return
+  const oldest = book.projects.flatMap(p => p.grants).sort((a, b) => a.lastUsedAt - b.lastUsedAt)
+  const remove = new Set<Grant>()
+  for (const g of oldest) {
+    if (excess <= 0) break
+    remove.add(g)
+    excess -= size(g)
+  }
+  for (const p of book.projects) p.grants = p.grants.filter(g => !remove.has(g))
+  book.projects = book.projects.filter(p => p.grants.length)
+}
+
+function change(book: Book, op: Operation, now: number): Outcome['kind'] {
+  if (op.kind === 'reset') {
+    book.projects = book.projects.filter(p => op.pathDigest !== undefined && p.pathDigest !== op.pathDigest)
+    book.generation++
+    return 'revoked'
+  }
+  if (op.kind === 'inspect') return 'miss'
+  if (op.kind === 'sweep') {
+    if (book.lastSweepAt && now >= book.lastSweepAt && now - book.lastSweepAt < DAY) return 'miss'
+    prune(book, now)
+    book.lastSweepAt = now
+    return 'saved'
+  }
+  const key = op.kind === 'observe' ? op : op.key
+  let project = book.projects.find(p => p.pathDigest === key.pathDigest)
+  if (project && project.fileDigest !== key.fileDigest) {
+    if (op.kind === 'save') return 'stale'
+    book.projects = book.projects.filter(p => p !== project)
+    book.generation++
+    return 'revoked'
+  }
+  if (op.kind === 'observe') {
+    // Fence a concurrent first save even when there is no entry to remove.
+    if (!project && op.changed) {
+      book.generation++
+      return 'revoked'
+    }
+    return 'miss'
+  }
+  if (op.kind === 'use') {
+    const grant = lookup(book, op.key, now)
+    if (!grant) return 'miss'
+    grant.lastUsedAt = now
+    return 'hit'
+  }
+  if (op.generation !== book.generation) return 'stale'
+  const { pathDigest, fileDigest, actionDigest, id } = op.key
+  if (!project) {
+    project = { pathDigest, fileDigest, grants: [] }
+    book.projects.push(project)
+  }
+  project.grants = project.grants.filter(g => g.id !== id)
+  project.grants.push({ id, actionDigest, lastUsedAt: now })
+  prune(book, now)
+  return 'saved'
+}
+
+export async function updatePermissions($: EngineInterface, op: Operation, now?: number): Promise<Outcome> {
+  const stale: Outcome = { kind: 'stale', generation: -1 }
+  let conflict = false
+  const unavailable: Outcome = { kind: 'unavailable', generation: -1 }
+  try {
+    now ??= await $.clock.now()
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { value, version } = await $.store.get(PERMISSIONS, { isVersioned: true })
+      let book: Book
+      try { book = parseBook(value) } catch {
+        if (conflict && op.kind === 'save') return stale
+        if (op.kind !== 'reset' || op.pathDigest !== undefined) return unavailable
+        book = emptyBook()
+        book.generation = now
+      }
+      const kind = change(book, op, now)
+      const outcome = { kind, generation: book.generation }
+      if (kind === 'miss' || kind === 'stale') return outcome
+      bound(book)
+      if ((op.kind === 'save' || (op.kind === 'use' && kind === 'hit')) && !lookup(book, op.key, now)) return unavailable
+      const result = await $.store.set(PERMISSIONS, book, { ifVersion: version })
+      if (result.isSet) return op.kind === 'use' && kind === 'revoked'
+        ? { kind: 'miss', generation: book.generation } : outcome
+      conflict = true
+    }
+  } catch {
+    if (!conflict) return unavailable
+  }
+  // After a CAS miss a reset may have won. Do not send as a one-off.
+  return op.kind === 'save' ? stale : unavailable
 }
 
 // ---- Catalog loading and command lookup (engine) ----
@@ -209,95 +471,6 @@ async function homeDir($: EngineInterface): Promise<string | undefined> {
   if (win) return win.replace(/\\/g, '/')
   const unix = await $.env.get("HOME")
   return unix ?? undefined
-}
-
-async function loadButtons(
-  $: EngineInterface,
-  cwd: string | undefined = projectCwd,
-): Promise<CatalogEntry[]> {
-  const home = await homeDir($)
-  const sources: Array<{ path: string; trust: CommandTrust }> = [
-    { path: `${$.plugin.root}/buttons.json`, trust: 'trusted' },
-    ...(home ? [{ path: `${home}/.claude/quick-buttons.buttons.json`, trust: 'trusted' as const }] : []),
-    { path: '.claude/quick-buttons.json', trust: 'project' },
-  ]
-
-  const layers: CatalogLayer[] = []
-  for (const { path, trust } of sources) {
-    const entries = await readCatalog($, path)
-    if (entries.length > 0) layers.push({ trust, entries })
-  }
-  return resolveCatalog(layers, name => projectCommandExists($, cwd, name))
-}
-
-// Project-defined commands live in <cwd>/.claude/commands (<name>.md file or
-// a <name>/ directory whose .md entries are files) and
-// <cwd>/.claude/skills/<name>/SKILL.md (a file). Existence alone is not
-// proof: entries are type-checked via $.fs.stat, so a directory named
-// `<name>.md`, an extensionless file, or a directory with a `.md` suffix does
-// not count as a command. Args are not part of the name; a project: namespace
-// prefix is accepted. Fail-closed: without a project directory nothing
-// project-originated dispatches; if stat fails or the engine lacks it, the
-// candidate is rejected. Note: engine capability members must be *called*
-// ($.fs.stat(path)) and may never be read or passed as values, so no
-// feature-detection of stat is possible - the call itself is the probe.
-type StatKind = 'file' | 'dir' | 'missing' | 'unknown'
-
-async function statKind($: EngineInterface, path: string): Promise<StatKind> {
-  try {
-    const s = (await $.fs.stat(path)) as
-      | { isFile?: () => boolean; isDirectory?: () => boolean }
-      | null
-      | undefined
-    if (s === null || s === undefined) return 'missing'
-    if (typeof s.isFile === 'function' && s.isFile()) return 'file'
-    if (typeof s.isDirectory === 'function' && s.isDirectory()) return 'dir'
-    return 'unknown'
-  } catch {
-    return 'missing'
-  }
-}
-
-// Basename of a $.fs.list entry (strings and {name} objects), trimmed of
-// trailing slashes.
-function listEntryName(e: unknown): string {
-  const raw =
-    typeof e === 'string'
-      ? e
-      : typeof (e as { name?: unknown })?.name === 'string'
-        ? (e as { name: string }).name
-        : ''
-  return raw.replace(/\/+$/, '').split('/').pop() ?? ''
-}
-
-export async function projectCommandExists(
-  $: EngineInterface,
-  cwd: string | undefined,
-  command: string,
-): Promise<boolean> {
-  if (!cwd) return false
-  const name = command.trim().split(/\s+/)[0]!.replace(/^project:/, '').replace(/\/+$/, '')
-  if (!/^[\w.-]+$/.test(name)) return false
-  const base = `${cwd.replace(/\/+$/, '')}/.claude`
-  try {
-    if ((await statKind($, `${base}/commands/${name}.md`)) === 'file') return true
-    if ((await statKind($, `${base}/skills/${name}/SKILL.md`)) === 'file') return true
-    const entries = await $.fs.list(`${base}/commands`)
-    const match = (Array.isArray(entries) ? entries : []).some(e => listEntryName(e) === name)
-    if (!match) return false
-    // A directory entry only counts when it is actually a directory whose
-    // .md entries are files; anything else is junk, not a command.
-    if ((await statKind($, `${base}/commands/${name}`)) !== 'dir') return false
-    const inner = await $.fs.list(`${base}/commands/${name}`)
-    for (const e of Array.isArray(inner) ? inner : []) {
-      const n = listEntryName(e)
-      if (!n.endsWith('.md')) continue
-      if ((await statKind($, `${base}/commands/${name}/${n}`)) === 'file') return true
-    }
-    return false
-  } catch {
-    return false
-  }
 }
 
 // The settings button is built in, it does not live in buttons.json.
@@ -325,6 +498,22 @@ export interface UiStrings {
   hint: string
   buttons: string
   label: string
+  permissionTitle: string
+  sendAsUser: string
+  commandWarning: string
+  sendOnce: string
+  runOnce: string
+  remember: string
+  cancel: string
+  changed: string
+  blocked: string
+  failed: string
+  notSaved: string
+  approvals: string
+  resetProject: string
+  resetAll: string
+  confirmReset: string
+  resetFailed: string
   sound: string
   [key: `sound${string}`]: string | undefined
 }
@@ -333,6 +522,22 @@ export interface UiStrings {
 // per language. The ru entry is localization data, not code.
 const BUILTIN_UI: Record<string, UiStrings> = {
   ru: {
+    permissionTitle: 'Проектная кнопка',
+    sendAsUser: 'Отправить от вашего имени',
+    commandWarning: 'Движок может выбрать личную команду с тем же именем.',
+    sendOnce: 'Отправить один раз',
+    runOnce: 'Выполнить один раз',
+    remember: 'Отправить и запомнить',
+    cancel: 'Отмена',
+    changed: 'Действие изменилось. Нажмите снова.',
+    blocked: 'Не удалось проверить команду проекта',
+    failed: 'Ошибка действия кнопки',
+    notSaved: 'Разрешение не сохранено',
+    approvals: 'Разрешения проекта',
+    resetProject: 'Сбросить для проекта',
+    resetAll: 'Сбросить все разрешения',
+    confirmReset: 'Подтвердить сброс для всех проектов',
+    resetFailed: 'Не удалось сбросить. Повторите.',
     on: 'вкл',
     off: 'выкл',
     language: 'язык',
@@ -347,6 +552,22 @@ const BUILTIN_UI: Record<string, UiStrings> = {
     soundStop: 'стоп',
   },
   en: {
+    permissionTitle: 'Project button',
+    sendAsUser: 'Send as you',
+    commandWarning: 'The engine may run a personal command with the same name.',
+    sendOnce: 'Send once',
+    runOnce: 'Run once',
+    remember: 'Send and remember',
+    cancel: 'Cancel',
+    changed: 'Action changed. Click again.',
+    blocked: 'Cannot verify project command',
+    failed: 'Button action failed',
+    notSaved: 'Permission not saved',
+    approvals: 'Project approvals',
+    resetProject: 'Reset this project',
+    resetAll: 'Reset all approvals',
+    confirmReset: 'Confirm reset for all projects',
+    resetFailed: 'Reset failed. Retry.',
     on: 'on',
     off: 'off',
     language: 'language',
@@ -390,14 +611,6 @@ async function loadLocales($: EngineInterface): Promise<Record<string, Partial<U
 }
 
 // ---- Visibility state ----
-
-// Project directory from session.start; anchors the command trust gate. The
-// engine's render events carry no session identity, so a module anchor is the
-// only hook available: a session.start writes it, the renders of that session
-// read it. Interactive sessions are one per process and a wrong anchor fails
-// closed (the gate degrades the button to a prompt), so the residual exposure
-// is two live sessions with different projects inside a single process.
-let projectCwd: string | undefined
 
 // Renders reading the atom are subscribed and redraw on writes by themselves.
 const disabledAtom = atom({ plugin: 'quick-buttons', key: 'disabled' } as const, {})
@@ -517,7 +730,11 @@ export function chooseSound(choices: SoundChoice[], want: string): SoundChoice |
 
 // ---- Top-level helpers ($ is traced only through these) ----
 
-async function openSettings($: EngineInterface, ui: UiStrings): Promise<void> {
+async function openSettings($: EngineInterface, ui: UiStrings, state: PermissionSession, cwd: string | undefined, lang: string): Promise<void> {
+  cancel(state)
+  const snapshot = await readSnapshot($, cwd)
+  await observe($, state, snapshot, ui)
+  await refreshCount($, state, snapshot, lang)
   const opened = await $.ui.open({
     id: PANE,
     title: `quick-buttons · ${ui.settings}`,
@@ -639,9 +856,180 @@ async function playCompletionSound($: EngineInterface, choice: SoundChoice): Pro
   }
 }
 
+// ---- Approval lifecycle. A pending request never leaves this registration. ----
+const APPROVAL = 'quick-buttons-approval'
+type Pending = {
+  token: number; snapshot: CatalogSnapshot; action: Action; lang: string; ui: UiStrings
+  decision?: CommandDecision; generation: number; key?: GrantKey
+}
+type PermissionSession = {
+  count: number; observed?: Pick<CatalogSnapshot, 'path' | 'bytes' | 'status'>
+  observing: number; serial: number; busy: boolean; pending?: Pending; suspended: boolean; confirmReset: boolean
+}
+export function permissionSession(): PermissionSession {
+  return { count: 0, observing: 0, serial: 0, busy: false, suspended: false, confirmReset: false }
+}
+export function cancel(state: PermissionSession) {
+  state.serial++
+  state.pending = undefined
+  state.confirmReset = false
+}
+
+export function preview(value: string): string {
+  return JSON.stringify(value).replace(/[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,
+    ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))
+}
+
+async function current($: EngineInterface, state: PermissionSession, ui: UiStrings, snapshot: CatalogSnapshot, action: Action, lang: string, cwd?: string) {
+  const rows = await $.config.list()
+  const language = rows.find(row => row.key === 'quick-buttons.language')?.value
+  if (typeof language === 'string' && language !== lang) return false
+  const fresh = await readSnapshot($, cwd)
+  await observe($, state, fresh, ui)
+  const candidate = actionFor(fresh, action.id, lang)
+  return fresh.path === snapshot.path && fresh.status === snapshot.status && fresh.bytes === snapshot.bytes &&
+    JSON.stringify(candidate) === JSON.stringify(action)
+}
+
+async function dispatch($: EngineInterface, action: Action, decision?: CommandDecision) {
+  if (action.kind === 'text') await $.prompt.submit({ text: action.text, asUser: true })
+  else if (!action.project) await $.command.run({ command: action.raw })
+  else if (decision?.kind === 'once') await $.command.run({ command: decision.name, args: decision.args })
+}
+
+export async function press($: EngineInterface, state: PermissionSession, snapshot: CatalogSnapshot,
+  id: string, lang: string, cwd: string | undefined, ui: UiStrings) {
+  if (state.busy || state.observing || state.pending) return
+  const action = actionFor(snapshot, id, lang)
+  if (!action) return
+  state.busy = true
+  const token = ++state.serial
+  try {
+    if (!await current($, state, ui, snapshot, action, lang, cwd)) {
+      $.ui.toast(ui.changed)
+      return
+    }
+    if (token !== state.serial) return
+    if (!action.project) return await dispatch($, action)
+    if (snapshot.status !== 'present' || !snapshot.path) return
+    const decision = action.kind === 'command' ? await checkCommand($, cwd, action.raw) : undefined
+    if (decision?.kind === 'blocked') {
+      $.ui.toast(ui.blocked)
+      return
+    }
+    const key = state.suspended ? undefined : await fingerprint(snapshot, action)
+    const result = await updatePermissions($, key ? { kind: 'use', key } : { kind: 'inspect' })
+    if (token !== state.serial) return
+    if (result.kind === 'hit' && !state.suspended) return await dispatch($, action)
+    state.pending = { token, snapshot, action, lang, ui, decision, generation: result.generation,
+      key: result.kind === 'unavailable' ? undefined : key }
+    const opened = await $.ui.open({ id: APPROVAL, title: ui.permissionTitle, focus: true, closeOnEscape: true })
+    if (!opened.isPlaced) {
+      cancel(state)
+      await $.ui.close({ id: APPROVAL })
+      $.ui.toast(ui.failed)
+    }
+  } catch {
+    cancel(state)
+    $.ui.toast(ui.failed)
+  } finally { state.busy = false }
+}
+
+export async function confirm($: EngineInterface, state: PermissionSession, token: number,
+  remember: boolean, cwd?: string) {
+  const request = state.pending
+  if (state.busy || !request || request.token !== token || (remember && !request.key)) return
+  state.pending = undefined
+  state.busy = true
+  const { snapshot, action, lang, ui, decision, generation, key } = request
+  try {
+    const same = await current($, state, ui, snapshot, action, lang, cwd)
+    const checked = action.kind === 'command' ? await checkCommand($, cwd, action.raw) : undefined
+    const held = await updatePermissions($, { kind: 'inspect' })
+    if (token !== state.serial) return
+    if (!same || JSON.stringify(checked) !== JSON.stringify(decision) || held.generation !== generation) {
+      $.ui.toast(ui.changed)
+      return
+    }
+    if (remember && key) {
+      if (state.suspended) return
+      const result = await updatePermissions($, { kind: 'save', key, generation })
+      if (result.kind === 'stale') { $.ui.toast(ui.changed); return }
+      if (result.kind !== 'saved') $.ui.toast(ui.notSaved)
+    }
+    if (state.serial === token) await dispatch($, action, decision)
+  } catch {
+    $.ui.toast(ui.failed)
+  } finally {
+    try { await $.ui.close({ id: APPROVAL }) } catch { $.ui.toast(ui.failed) }
+    state.busy = false
+  }
+}
+
+const permissionRevision = atom({ plugin: 'quick-buttons', key: 'permissionRevision' } as const, 0)
+
+// Only a transition (including the first observation) touches the store.
+export async function observe($: EngineInterface, state: PermissionSession, snapshot: CatalogSnapshot, ui: UiStrings) {
+  const { path, bytes, status } = snapshot
+  if (!path) return
+  const last = state.observed
+  if (last?.path === path && last.bytes === bytes && last.status === status) return
+  state.observed = { path, bytes, status }
+  // Invalidate even a confirmation already consumed by its handler. No
+  // click can reuse the old approval until all outstanding writes finish.
+  if (last) cancel(state)
+  state.observing++
+  try {
+    const pathDigest = await sha(path)
+    const fileDigest = status === 'present' ? await sha(decodeBytes(bytes)) : undefined
+    const result = await updatePermissions($, { kind: 'observe', pathDigest, fileDigest, changed: !!last })
+    if (result.kind !== 'unavailable') return
+  } catch { /* No durable invalidation possible. */ }
+  finally { state.observing-- }
+  state.suspended = true
+  $.ui.toast(ui.resetFailed)
+}
+
+export async function refreshCount($: EngineInterface, state: PermissionSession, snapshot: CatalogSnapshot, lang: string) {
+  state.count = 0
+  if (state.suspended || snapshot.status !== 'present') return
+  try {
+    const keys: GrantKey[] = []
+    const pathDigest = await sha(snapshot.path)
+    const fileDigest = await sha(decodeBytes(snapshot.bytes))
+    for (const id of snapshot.project) {
+      const action = actionFor(snapshot, id, lang)
+      if (action?.kind === 'text') keys.push({ id, pathDigest, fileDigest, actionDigest: await actionHash(action) })
+    }
+    state.count = await countCurrent($, keys, await $.clock.now())
+  } catch { state.count = 0 }
+}
+
+export async function resetPermissions($: EngineInterface, state: PermissionSession, cwd: string | undefined,
+  all: boolean, ui: UiStrings) {
+  if (state.busy) return
+  if (all && !state.confirmReset) { state.confirmReset = true; return }
+  const root = projectRoot(cwd)
+  if (!all && !root) return
+  cancel(state)
+  state.busy = true
+  try {
+    const pathDigest = all ? undefined : await sha(`${root}/quick-buttons.json`)
+    const result = await updatePermissions($, { kind: 'reset', pathDigest })
+    if (result.kind !== 'revoked') throw Error('Reset failed')
+    state.suspended = false
+    state.count = 0
+  } catch {
+    state.suspended = true
+    $.ui.toast(ui.resetFailed)
+  } finally { state.busy = false }
+}
+
 // ---- Registration ----
 
 export const register: Register = (on, options) => {
+  const permissions = permissionSession()
+  let projectCwd: string | undefined
   const opts = (options ?? {}) as Record<string, unknown>
   const lang = typeof opts.language === 'string' ? opts.language : 'en'
 
@@ -674,6 +1062,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     // The project directory anchors the command trust gate: project-layer
     // buttons may only dispatch commands the project itself defines.
+    cancel(permissions)
     projectCwd = typeof e.cwd === 'string' ? e.cwd : undefined
     await $.command.register({
       name: 'buttons-config',
@@ -681,12 +1070,13 @@ export const register: Register = (on, options) => {
     })
     await seedStateFromStore($)
     await seedSoundChoiceFromStore($)
+    await updatePermissions($, { kind: 'sweep' })
     return next(e)
   })
 
   on('command.run', { command: 'buttons-config' }, async $ => {
     const locales = await loadLocales($)
-    await openSettings($, uiStringsFor(locales, lang))
+    await openSettings($, uiStringsFor(locales, lang), permissions, projectCwd, lang)
     return { text: 'quick-buttons: settings pane opened.' }
   })
 
@@ -694,7 +1084,9 @@ export const register: Register = (on, options) => {
     const soundOn = (await read($, soundAtom)) ?? true
     const locales = await loadLocales($)
     const ui = uiStringsFor(locales, lang)
-    const catalog = withSettings(await loadButtons($))
+    const snapshot = await readSnapshot($, projectCwd)
+    await observe($, permissions, snapshot, ui)
+    const catalog = withSettings(snapshot.entries)
     const disabled = (await read($, disabledAtom)) ?? {}
     const visible = catalog.filter(b => disabled[b.id] !== true)
     const buttons = buttonsFor(visible, lang, show)
@@ -704,17 +1096,7 @@ export const register: Register = (on, options) => {
 
     const { Box, Button } = $.ui.resolve(e)
 
-    const send = (b: HudButton) => async () => {
-      // Command buttons dispatch from the catalog's structured command
-      // field through $.command.run — the engine rejects slash-prefixed
-      // text in $.prompt.submit ("run one with $.command.run"), and the
-      // name is passed without the slash.
-      if (b.command) {
-        await $.command.run({ command: b.command })
-      } else {
-        await $.prompt.submit({ text: b.submit, asUser: true })
-      }
-    }
+    const send = (b: HudButton) => () => press($, permissions, snapshot, b.id, lang, projectCwd, ui)
 
     // Prompt buttons on the left, the ⚙ settings button pressed to the right edge.
     const left = buttons.filter(b => b.kind !== 'pane')
@@ -740,7 +1122,7 @@ export const register: Register = (on, options) => {
               key={b.id}
               label={b.label}
               onPress={() => {
-                void openSettings($, ui)
+                void openSettings($, ui, permissions, projectCwd, lang)
               }}
             />
           ))}
@@ -749,11 +1131,45 @@ export const register: Register = (on, options) => {
     )
   })
 
+  on('ui.close', async (_, e, next) => {
+    if (e.id === APPROVAL || e.id === PANE) cancel(permissions)
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Pane', requestId: APPROVAL }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const request = permissions.pending
+    if (!request) return <Text>{uiStringsFor(undefined, lang).changed}</Text>
+    const { token, action, snapshot, ui, key } = request
+    const command = action.kind === 'command'
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="column" overflowY="scroll">
+          <Text bold>{ui.permissionTitle}</Text>
+          <Text>{preview(snapshot.path)}</Text>
+          <Text>{preview(action.id)}</Text>
+          <Text>{preview(action.label)}</Text>
+          <Text bold>{command ? ui.commandWarning : ui.sendAsUser}</Text>
+          <Text>{preview(command ? '/' + action.raw : action.text)}</Text>
+        </Box>
+        <Button key="cancel" label={ui.cancel} onPress={async () => {
+          if (permissions.pending?.token !== token) return
+          cancel(permissions)
+          await $.ui.close({ id: APPROVAL })
+        }} />
+        <Button key="once" label={command ? ui.runOnce : ui.sendOnce}
+          onPress={() => confirm($, permissions, token, false, projectCwd)} />
+        {key && <Button key="remember" label={ui.remember}
+          onPress={() => confirm($, permissions, token, true, projectCwd)} />}
+      </Box>
+    )
+  })
+
   // Settings pane submenu: language picker and catalog button toggles.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Select } = $.ui.resolve(e)
     const rows = await $.config.list()
-    const rowFor = (field: string) => rows.find(r => r.key.endsWith('.' + field))
+    const rowFor = (field: string) => rows.find(r => r.key === 'quick-buttons.' + field)
     const rowValue = (field: string): unknown => rowFor(field)?.value
     const rowKey = (field: string): string => rowFor(field)?.key ?? `quick-buttons.${field}`
 
@@ -761,7 +1177,9 @@ export const register: Register = (on, options) => {
     const paneLang = typeof rawLang === 'string' ? rawLang : 'en'
     const disabled = (await read($, disabledAtom)) ?? {}
     const soundOn = (await read($, soundAtom)) ?? true
-    const catalog = await loadButtons($)
+    await read($, permissionRevision)
+    const settingsSnapshot = await readSnapshot($, projectCwd)
+    const catalog = settingsSnapshot.entries
     const locales = await loadLocales($)
     const ui = uiStringsFor(locales, paneLang)
 
@@ -777,6 +1195,12 @@ export const register: Register = (on, options) => {
       label: uiStringsFor(locales, code).label,
     }))
 
+    const asking = permissions.confirmReset
+    const reset = (all: boolean) => async () => {
+      if (asking !== permissions.confirmReset) return
+      await resetPermissions($, permissions, projectCwd, all, ui)
+      await update($, permissionRevision, n => n + 1)
+    }
     const toggles = catalog.filter(b => b.kind === 'prompt')
 
     return (
@@ -802,7 +1226,7 @@ export const register: Register = (on, options) => {
               void (async () => {
                 await setConfig($, rowKey('language'), value)
                 // Re-title the open pane for the new language.
-                await openSettings($, uiStringsFor(locales, value))
+                await openSettings($, uiStringsFor(locales, value), permissions, projectCwd, value)
               })()
             }}
           />
@@ -868,6 +1292,18 @@ export const register: Register = (on, options) => {
           </Box>
         )}
 
+        <Box flexDirection="column">
+          <Text bold>{ui.approvals}: {permissions.count}</Text>
+          {settingsSnapshot.path !== '' && !asking && (
+            <Button key="reset-project" label={ui.resetProject} onPress={reset(false)} />
+          )}
+          {asking && <Button key="cancel-reset" label={ui.cancel} onPress={async () => {
+            permissions.confirmReset = false
+            await update($, permissionRevision, n => n + 1)
+          }} />}
+          <Button key={asking ? 'confirm-reset' : 'reset-all'}
+            label={asking ? ui.confirmReset : ui.resetAll} onPress={reset(true)} />
+        </Box>
         <Button key="close" variant="primary" label={ui.close} onPress={() => { void $.ui.close({ id: PANE }) }} />
         <Text dimColor>{ui.hint}</Text>
       </Box>

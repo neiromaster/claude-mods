@@ -4,6 +4,7 @@ declare module 'claude-code' {
       disabled: Record<string, boolean>
       sound: boolean
       soundChoice: string
+      permissionRevision: number
     }
   }
 }

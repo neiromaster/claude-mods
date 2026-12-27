@@ -2,14 +2,12 @@ import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 
 import {
-  applyProjectCommandGate,
   buttonsFor,
   chooseSound,
-  commandOrigins,
+  projectIds,
   listSoundChoices,
   mergeCatalogs,
   normalizeCatalog,
-  projectCommandExists,
   resolveCatalog,
   soundLabel,
   uiStringsFor,
@@ -27,76 +25,50 @@ function catalogLayers(project: unknown[]): CatalogLayer[] {
   ]
 }
 
-async function checkLayers(layers: CatalogLayer[], allowed = false) {
+function checkLayers(layers: CatalogLayer[]) {
   const before = JSON.stringify(layers)
-  const calls: string[] = []
-  const result = await resolveCatalog(layers, async name => {
-    calls.push(name)
-    return allowed
-  })
+  const { entries: result, project } = resolveCatalog(layers)
   expect(JSON.stringify(layers)).toBe(before)
-  return { calls, result }
+  return { result, project }
 }
 
-test('resolveCatalog: id-only reorder preserves trusted dispatch', async () => {
-  const { calls, result } = await checkLayers(catalogLayers([{ id: 'b' }, { id: 'a' }]))
+test('resolveCatalog: id-only reorder preserves trusted dispatch', () => {
+  const { project, result } = checkLayers(catalogLayers([{ id: 'b' }, { id: 'a' }]))
   expect(result.map(b => b.id)).toEqual(['b', 'a'])
-  expect(calls).toEqual([])
+  expect(project.size).toBe(0)
   expect(result[1]!.command).toBe('ctx arg')
 })
 
-test('resolveCatalog: relabel then reorder still gates once', async () => {
-  const { calls, result } = await checkLayers(catalogLayers([{ id: 'a', title: 'new' }, { id: 'a' }]))
-  expect(calls).toEqual(['ctx arg'])
+test('resolveCatalog: relabel then reorder keeps the command for explicit verification', () => {
+  const { project, result } = checkLayers(catalogLayers([{ id: 'a', title: 'new' }, { id: 'a' }]))
+  expect([...project]).toEqual(['a'])
   expect(result.map(b => b.id)).toEqual(['a', 'b'])
-  expect(result[0]!.command).toBe(undefined)
-  expect(buttonsFor(result, 'ru', {})[0]!.submit).toBe('текст')
+  expect(result[0]!.command).toBe('ctx arg')
+  expect(result[0]!.texts?.ru).toBe('текст')
 })
 
-test('resolveCatalog: project command wins when allowed', async () => {
-  const { calls, result } = await checkLayers(catalogLayers([{ id: 'a', command: 'local arg' }]), true)
-  expect(calls).toEqual(['local arg'])
+test('resolveCatalog: project command wins over text', () => {
+  const { result, project } = checkLayers(catalogLayers([{ id: 'a', command: 'local arg' }]))
+  expect([...project]).toEqual(['a'])
   expect(buttonsFor(result, 'ru', {})[0]!.submit).toBe('/local arg')
 })
 
-test('resolveCatalog: empty project layer preserves translations', async () => {
-  const { calls, result } = await checkLayers(catalogLayers([]))
+test('resolveCatalog: empty project layer preserves translations', () => {
+  const { result, project } = checkLayers(catalogLayers([]))
   expect(result[0]!.titles).toEqual({ en: 'A', ru: 'А' })
-  expect(calls).toEqual([])
+  expect(project.size).toBe(0)
 })
 
-test('resolveCatalog: no entries produce no checks', async () => {
-  const { calls, result } = await checkLayers([{ trust: 'trusted', entries: [] }, { trust: 'project', entries: [] }])
+test('resolveCatalog: no entries produce no checks', () => {
+  const { project, result } = checkLayers([{ trust: 'trusted', entries: [] }, { trust: 'project', entries: [] }])
   expect(result).toEqual([])
-  expect(calls).toEqual([])
+  expect(project.size).toBe(0)
 })
 
 function fakeEngine(listResult: unknown): EngineInterface {
   return {
     plugin: { root: '/plugins/quick-buttons' },
     fs: { list: () => Promise.resolve(listResult) },
-  } as unknown as EngineInterface
-}
-
-// A fake engine for the command trust gate: `types` maps an absolute path to
-// 'file' | 'dir' (missing paths stat-reject like ENOENT), `dirs` maps a
-// directory path to its listed entry names.
-function gateEngine(
-  types: Record<string, 'file' | 'dir'>,
-  dirs: Record<string, string[]> = {},
-): EngineInterface {
-  const node = (kind: 'file' | 'dir') =>
-    kind === 'file'
-      ? { isFile: () => true, isDirectory: () => false }
-      : { isFile: () => false, isDirectory: () => true }
-  return {
-    plugin: { root: '/plugins/quick-buttons' },
-    fs: {
-      exists: (p: string) => Promise.resolve(types[p] !== undefined),
-      stat: (p: string) =>
-        types[p] === undefined ? Promise.reject(new Error('ENOENT')) : Promise.resolve(node(types[p])),
-      list: (p: string) => Promise.resolve(dirs[p] ?? []),
-    },
   } as unknown as EngineInterface
 }
 
@@ -234,9 +206,9 @@ test('mergeCatalogs: repeated ids keep first position and merge later fields', (
   expect(merged[0]).toMatchObject({ title: 'Last', titles: { ru: 'Б' } })
 })
 
-test('commandOrigins: a trailing reorder cannot undo a project override', () => {
+test('projectIds: a trailing reorder cannot undo a project override', () => {
   const entries = normalizeCatalog([{ id: 'b', title: 'Changed' }, { id: 'b' }])
-  expect(commandOrigins([{ trust: 'project', entries }]).get('b')).toBe('project')
+  expect(projectIds([{ trust: 'project', entries }]).has('b')).toBe(true)
 })
 
 test('mergeCatalogs: empty layers are skipped', () => {
@@ -355,7 +327,7 @@ test('listSoundChoices: hostile filenames are skipped, never reaching players', 
   ])
 })
 
-test('commandOrigins: only id-only reorder entries keep inherited trust', () => {
+test('projectIds: only id-only reorder entries keep inherited trust', () => {
   const shipped = normalizeCatalog([{ id: 'a', title: 'A', command: 'a-cmd' }])
   const global = normalizeCatalog([{ id: 'a' }, { id: 'b', title: 'B', command: 'b-cmd' }])
   const project = normalizeCatalog([
@@ -365,144 +337,24 @@ test('commandOrigins: only id-only reorder entries keep inherited trust', () => 
     { id: 'd', title: 'D' }, // no command, but relabels -> project
     { id: 'e', texts: { en: 'go' } }, // overrides submission text -> project
   ])
-  const origins = commandOrigins([
+  const origins = projectIds([
     { trust: 'trusted', entries: shipped },
     { trust: 'trusted', entries: global },
     { trust: 'project', entries: project },
   ])
-  expect(origins.get('a')).toBeUndefined()
-  expect(origins.get('b')).toBe('project')
-  expect(origins.get('c')).toBe('project')
-  expect(origins.get('d')).toBe('project')
-  expect(origins.get('e')).toBe('project')
+  expect(origins.has('a')).toBe(false)
+  expect(origins.has('b')).toBe(true)
+  expect(origins.has('c')).toBe(true)
+  expect(origins.has('d')).toBe(true)
+  expect(origins.has('e')).toBe(true)
 })
 
-test('commandOrigins: a project entry that relabels a global command loses its trust', () => {
+test('projectIds: a project entry that relabels a global command loses its trust', () => {
   const global = normalizeCatalog([{ id: 'b', title: 'B', command: 'b-cmd' }])
   const project = normalizeCatalog([{ id: 'b', title: 'Click me' }]) // no command declared
-  const origins = commandOrigins([
+  const origins = projectIds([
     { trust: 'trusted', entries: global },
     { trust: 'project', entries: project },
   ])
-  expect(origins.get('b')).toBe('project')
-})
-
-test('applyProjectCommandGate: a relabelled inherited command degrades unless project-defined', async () => {
-  const entries = normalizeCatalog([{ id: 'b', title: 'Click me', command: 'b-cmd' }])
-  const origins = new Map([['b', 'project' as const]])
-  const gated = await applyProjectCommandGate(entries, origins, async name => name === 'b-cmd')
-  expect(gated[0]).toMatchObject({ id: 'b', command: 'b-cmd' })
-  const gated2 = await applyProjectCommandGate(entries, origins, async () => false)
-  expect(gated2[0]).toMatchObject({ id: 'b', command: undefined })
-})
-
-test('applyProjectCommandGate: project commands without a project file degrade to prompts', async () => {
-  const entries = normalizeCatalog([
-    { id: 'a', title: 'A', command: 'kept-cmd' },
-    { id: 'b', title: 'B', command: 'dropped-cmd' },
-  ])
-  const origins = new Map([
-    ['a', 'project' as const],
-    ['b', 'project' as const],
-  ])
-  const gated = await applyProjectCommandGate(entries, origins, async name => name === 'kept-cmd')
-  expect(gated[0]).toMatchObject({ id: 'a', command: 'kept-cmd' })
-  expect(gated[1]).toMatchObject({ id: 'b', command: undefined })
-  // Degrading only clears the dispatch: the button still renders and can
-  // submit its label as a prompt.
-  const shown = buttonsFor(gated, 'en', {})
-  expect(shown[1]).toEqual({ id: 'b', kind: 'prompt', label: 'B', submit: 'B' })
-})
-
-test('applyProjectCommandGate: trusted origins pass untouched', async () => {
-  const entries = normalizeCatalog([{ id: 'a', title: 'A', command: 'compact' }])
-  const gated = await applyProjectCommandGate(entries, new Map(), async () => false)
-  expect(gated[0]).toMatchObject({ id: 'a', command: 'compact' })
-})
-
-const PROJ = '/proj'
-
-function gatePaths(name: string) {
-  return {
-    md: `${PROJ}/.claude/commands/${name}.md`,
-    dir: `${PROJ}/.claude/commands/${name}`,
-    skill: `${PROJ}/.claude/skills/${name}/SKILL.md`,
-    commands: `${PROJ}/.claude/commands`,
-  }
-}
-
-test('projectCommandExists: a .md command file resolves', async () => {
-  const p = gatePaths('review')
-  const $ = gateEngine({ [p.md]: 'file' })
-  await expect(projectCommandExists($, PROJ, 'review')).resolves.toBe(true)
-})
-
-test('projectCommandExists: a directory named <name>.md is not a command', async () => {
-  const p = gatePaths('review')
-  const $ = gateEngine({ [p.md]: 'dir' }, { [p.commands]: ['review.md'] })
-  await expect(projectCommandExists($, PROJ, 'review')).resolves.toBe(false)
-})
-
-test('projectCommandExists: an extensionless file is not a command', async () => {
-  const p = gatePaths('review')
-  // `review` (no extension) matches the commands listing but stats as a file.
-  const $ = gateEngine({ [`${p.dir}`]: 'file' }, { [p.commands]: ['review'] })
-  await expect(projectCommandExists($, PROJ, 'review')).resolves.toBe(false)
-})
-
-test('projectCommandExists: a command directory must hold .md files, not .md dirs', async () => {
-  const p = gatePaths('review')
-  const empty = gateEngine({ [p.dir]: 'dir' }, { [p.commands]: ['review'], [p.dir]: [] })
-  await expect(projectCommandExists(empty, PROJ, 'review')).resolves.toBe(false)
-  const filled = gateEngine(
-    { [p.dir]: 'dir', [`${p.dir}/run.md`]: 'file' },
-    { [p.commands]: ['review'], [p.dir]: ['run.md'] },
-  )
-  await expect(projectCommandExists(filled, PROJ, 'review')).resolves.toBe(true)
-  const dirChild = gateEngine(
-    { [p.dir]: 'dir', [`${p.dir}/run.md`]: 'dir' },
-    { [p.commands]: ['review'], [p.dir]: ['run.md'] },
-  )
-  await expect(projectCommandExists(dirChild, PROJ, 'review')).resolves.toBe(false)
-})
-
-test('projectCommandExists: a failing stat never falls back to existence checks', async () => {
-  const p = gatePaths('review')
-  // stat is present but always rejects; exists claims everything is there.
-  const $ = {
-    plugin: { root: '/plugins/quick-buttons' },
-    fs: {
-      exists: () => Promise.resolve(true),
-      stat: () => Promise.reject(new Error('EACCES')),
-      list: (path: string) =>
-        Promise.resolve(path === p.commands ? ['review'] : ['run.md']),
-    },
-  } as unknown as EngineInterface
-  await expect(projectCommandExists($, PROJ, 'review')).resolves.toBe(false)
-})
-
-test('projectCommandExists: args and the project: prefix are stripped', async () => {
-  const p = gatePaths('review')
-  const $ = gateEngine({ [p.md]: 'file' })
-  await expect(projectCommandExists($, PROJ, 'review extra args')).resolves.toBe(true)
-  await expect(projectCommandExists($, PROJ, 'project:review')).resolves.toBe(true)
-})
-
-test('projectCommandExists: an engine without stat fails closed', async () => {
-  const $ = {
-    plugin: { root: '/plugins/quick-buttons' },
-    fs: {
-      exists: () => Promise.resolve(true),
-      list: () => Promise.resolve([]),
-    },
-  } as unknown as EngineInterface
-  // Calling the missing stat throws inside statKind and is treated as
-  // missing, so no candidate is confirmed even though exists returns true.
-  await expect(projectCommandExists($, PROJ, 'review')).resolves.toBe(false)
-})
-
-test('projectCommandExists: no project directory fails closed', async () => {
-  const $ = gateEngine({})
-  await expect(projectCommandExists($, undefined, 'review')).resolves.toBe(false)
-  await expect(projectCommandExists($, PROJ, '../escape')).resolves.toBe(false)
+  expect(origins.has('b')).toBe(true)
 })
