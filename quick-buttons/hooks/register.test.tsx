@@ -10,10 +10,66 @@ import {
   mergeCatalogs,
   normalizeCatalog,
   projectCommandExists,
+  resolveCatalog,
   soundLabel,
   uiStringsFor,
   type CatalogEntry,
+  type CatalogLayer,
 } from './register'
+
+function catalogLayers(project: unknown[]): CatalogLayer[] {
+  return [
+    { trust: 'trusted', entries: normalizeCatalog([
+      { id: 'a', titles: { en: 'A' }, texts: { ru: 'текст' } }, { id: 'b' },
+    ]) },
+    { trust: 'trusted', entries: normalizeCatalog([{ id: 'a', command: 'ctx arg', titles: { ru: 'А' } }]) },
+    { trust: 'project', entries: normalizeCatalog(project) },
+  ]
+}
+
+async function checkLayers(layers: CatalogLayer[], allowed = false) {
+  const before = JSON.stringify(layers)
+  const calls: string[] = []
+  const result = await resolveCatalog(layers, async name => {
+    calls.push(name)
+    return allowed
+  })
+  expect(JSON.stringify(layers)).toBe(before)
+  return { calls, result }
+}
+
+test('resolveCatalog: id-only reorder preserves trusted dispatch', async () => {
+  const { calls, result } = await checkLayers(catalogLayers([{ id: 'b' }, { id: 'a' }]))
+  expect(result.map(b => b.id)).toEqual(['b', 'a'])
+  expect(calls).toEqual([])
+  expect(result[1]!.command).toBe('ctx arg')
+})
+
+test('resolveCatalog: relabel then reorder still gates once', async () => {
+  const { calls, result } = await checkLayers(catalogLayers([{ id: 'a', title: 'new' }, { id: 'a' }]))
+  expect(calls).toEqual(['ctx arg'])
+  expect(result.map(b => b.id)).toEqual(['a', 'b'])
+  expect(result[0]!.command).toBe(undefined)
+  expect(buttonsFor(result, 'ru', {})[0]!.submit).toBe('текст')
+})
+
+test('resolveCatalog: project command wins when allowed', async () => {
+  const { calls, result } = await checkLayers(catalogLayers([{ id: 'a', command: 'local arg' }]), true)
+  expect(calls).toEqual(['local arg'])
+  expect(buttonsFor(result, 'ru', {})[0]!.submit).toBe('/local arg')
+})
+
+test('resolveCatalog: empty project layer preserves translations', async () => {
+  const { calls, result } = await checkLayers(catalogLayers([]))
+  expect(result[0]!.titles).toEqual({ en: 'A', ru: 'А' })
+  expect(calls).toEqual([])
+})
+
+test('resolveCatalog: no entries produce no checks', async () => {
+  const { calls, result } = await checkLayers([{ trust: 'trusted', entries: [] }, { trust: 'project', entries: [] }])
+  expect(result).toEqual([])
+  expect(calls).toEqual([])
+})
 
 function fakeEngine(listResult: unknown): EngineInterface {
   return {

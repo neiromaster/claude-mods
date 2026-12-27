@@ -133,6 +133,67 @@ export function mergeCatalogs(layers: CatalogEntry[][]): CatalogEntry[] {
   return result
 }
 
+// ---- Command trust (project layer) ----
+
+export type CommandTrust = 'trusted' | 'project'
+export type CatalogLayer = { trust: CommandTrust; entries: CatalogEntry[] }
+
+export function resolveCatalog(
+  layers: CatalogLayer[],
+  exists: (name: string) => Promise<boolean>,
+): Promise<CatalogEntry[]> {
+  const merged = mergeCatalogs(layers.map(layer => layer.entries))
+  // Only the original layers distinguish a pure reorder from a project override.
+  return applyProjectCommandGate(merged, commandOrigins(layers), exists)
+}
+
+// A layer entry that carries no payload of its own: a pure reorder entry.
+// Anything else — a title, texts, a command — is a definition, not a reorder.
+function isPureReorder(b: CatalogEntry): boolean {
+  return (
+    b.command === undefined &&
+    b.text === undefined &&
+    b.texts === undefined &&
+    b.title === '' &&
+    Object.keys(b.titles).length === 0
+  )
+}
+
+// Which ids had their command set (or kept) by a restricted (project) layer.
+// A pure id-only reorder entry inherits whatever it inherits without changing
+// the origin. But a project entry that *overrides any other field* while
+// leaving the command inherited is a definition too: relabelling a global
+// command button must not preserve the inherited dispatch authority, so the
+// id is marked project and its command has to resolve in the project itself.
+export function commandOrigins(layers: CatalogLayer[]): Map<string, CommandTrust> {
+  const origins = new Map<string, CommandTrust>()
+  for (const { trust, entries } of layers) {
+    if (trust !== 'project') continue
+    for (const b of entries) {
+      if (b.command !== undefined || !isPureReorder(b)) origins.set(b.id, 'project')
+    }
+  }
+  return origins
+}
+
+export async function applyProjectCommandGate(
+  entries: CatalogEntry[],
+  origins: Map<string, CommandTrust>,
+  exists: (name: string) => Promise<boolean>,
+): Promise<CatalogEntry[]> {
+  const result: CatalogEntry[] = []
+  for (const b of entries) {
+    if (origins.get(b.id) === 'project' && b.command !== undefined && !(await exists(b.command))) {
+      result.push({ ...b, command: undefined })
+    } else {
+      result.push(b)
+    }
+  }
+  return result
+}
+
+// ---- Catalog loading and command lookup (engine) ----
+
 async function readCatalog($: EngineInterface, path: string): Promise<CatalogEntry[]> {
   try {
     const raw = await $.fs.read(path)
@@ -161,73 +222,12 @@ async function loadButtons(
     { path: '.claude/quick-buttons.json', trust: 'project' },
   ]
 
-  const layers: CatalogEntry[][] = []
-  const tagged: Array<{ trust: CommandTrust; entries: CatalogEntry[] }> = []
+  const layers: CatalogLayer[] = []
   for (const { path, trust } of sources) {
     const entries = await readCatalog($, path)
-    if (entries.length > 0) {
-      layers.push(entries)
-      tagged.push({ trust, entries })
-    }
+    if (entries.length > 0) layers.push({ trust, entries })
   }
-  const merged = mergeCatalogs(layers)
-  // A command set by the project layer must resolve to a command the
-  // project itself defines; otherwise the button degrades to a plain
-  // prompt submit instead of dispatching an arbitrary command name.
-  return applyProjectCommandGate(merged, commandOrigins(tagged), name =>
-    projectCommandExists($, cwd, name),
-  )
-}
-
-// ---- Command trust (project layer) ----
-
-export type CommandTrust = 'trusted' | 'project'
-
-// A layer entry that carries no payload of its own: a pure reorder entry.
-// Anything else — a title, texts, a command — is a definition, not a reorder.
-function isPureReorder(b: CatalogEntry): boolean {
-  return (
-    b.command === undefined &&
-    b.text === undefined &&
-    b.texts === undefined &&
-    b.title === '' &&
-    Object.keys(b.titles).length === 0
-  )
-}
-
-// Which ids had their command set (or kept) by a restricted (project) layer.
-// A pure id-only reorder entry inherits whatever it inherits without changing
-// the origin. But a project entry that *overrides any other field* while
-// leaving the command inherited is a definition too: relabelling a global
-// command button must not preserve the inherited dispatch authority, so the
-// id is marked project and its command has to resolve in the project itself.
-export function commandOrigins(
-  layers: Array<{ trust: CommandTrust; entries: CatalogEntry[] }>,
-): Map<string, CommandTrust> {
-  const origins = new Map<string, CommandTrust>()
-  for (const { trust, entries } of layers) {
-    if (trust !== 'project') continue
-    for (const b of entries) {
-      if (b.command !== undefined || !isPureReorder(b)) origins.set(b.id, 'project')
-    }
-  }
-  return origins
-}
-
-export async function applyProjectCommandGate(
-  entries: CatalogEntry[],
-  origins: Map<string, CommandTrust>,
-  exists: (name: string) => Promise<boolean>,
-): Promise<CatalogEntry[]> {
-  const result: CatalogEntry[] = []
-  for (const b of entries) {
-    if (origins.get(b.id) === 'project' && b.command !== undefined && !(await exists(b.command))) {
-      result.push({ ...b, command: undefined })
-    } else {
-      result.push(b)
-    }
-  }
-  return result
+  return resolveCatalog(layers, name => projectCommandExists($, cwd, name))
 }
 
 // Project-defined commands live in <cwd>/.claude/commands (<name>.md file or
