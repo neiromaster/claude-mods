@@ -38,6 +38,7 @@
     "saveUnknown": "No se pudo verificar el ajuste guardado.",
     "displayFailed": "No se pudo actualizar la pantalla. Abre los ajustes de nuevo.",
     "settingsBusy": "Cambiando el idioma. Inténtalo más tarde.",
+    "previewFailed": "No se pudo reproducir el sonido",
     "languageFailed": "No se pudo cambiar el idioma.",
     "resetFailed": "Error al restablecer. Reintenta."
   },
@@ -73,6 +74,7 @@
     "saveUnknown": "Impossible de vérifier le réglage enregistré.",
     "displayFailed": "Impossible d’actualiser l’affichage. Rouvrez les réglages.",
     "settingsBusy": "Changement de langue en cours. Réessayez plus tard.",
+    "previewFailed": "Impossible de lire le son",
     "languageFailed": "Impossible de changer la langue.",
     "resetFailed": "Échec de la réinitialisation. Réessayez."
   }

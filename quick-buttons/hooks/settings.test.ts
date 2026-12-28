@@ -235,9 +235,10 @@ for (const readFails of [false, true]) test(`refresh repairs failed display (rea
 test('only the latest saved sound is previewed, even when muted', async () => {
   const h = client(memory({ sound: false })), s = createSettingsSession()
   const played: string[] = []
-  Object.assign(h.$, { env: { get: async () => undefined }, audio: {
-    play: async ({ asset }: { asset: string }) => { played.push(asset); throw Error() },
-  } })
+  Object.assign(h.$, {
+    session: { surfaces: async () => ['terminal'], info: async () => ({ platform: 'macos' }) },
+    audio: { play: async ({ asset }: { asset: string }) => { played.push(asset); throw Error() } },
+  })
   await refreshSettings(h.$, s, ui)
   const pick = (id: string) => enqueueSetting(h.$, s, { key: 'soundChoice', value: id }, ui,
     { id, file: `assets/${id}.wav` })
@@ -253,6 +254,64 @@ test('only the latest saved sound is previewed, even when muted', async () => {
   expect(played).toEqual(['assets/b.wav'])
   expect(h.disk.soundChoice).toBe('b')
   expect(h.atoms.soundChoice).toBe('b')
+})
+
+for (const stage of ['route', 'playing']) test(`latest preview survives delayed ${stage}`, async () => {
+  const h = client(), s = createSettingsSession(), entered = gate(), resume = gate()
+  const played: string[] = []
+  let first = true
+  async function pause() {
+    if (!first) return
+    first = false
+    entered.release()
+    await resume.wait
+  }
+  Object.assign(h.$, {
+    session: { surfaces: async () => ['terminal'], info: async () => {
+      if (stage === 'route') await pause()
+      return { platform: 'macos' }
+    } },
+    audio: { play: async ({ asset }: { asset: string }) => {
+      played.push(asset)
+      if (stage === 'playing') await pause()
+      throw Error('private path')
+    } },
+  })
+  const pick = (id: string) => enqueueSetting(h.$, s, { key: 'soundChoice', value: id }, ui,
+    { id, file: `assets/${id}.wav` })
+  const a = pick('a')
+  await Promise.race([a, entered.wait])
+  await pick('b')
+  expect(h.disk.soundChoice).toBe('b')
+  resume.release()
+  await a
+  expect(played).toEqual(stage === 'route' ? ['assets/b.wav'] : ['assets/a.wav', 'assets/b.wav'])
+  expect(h.notices).toEqual(['Could not play sound'])
+  Object.assign(h.$, { ui: { toast: () => { throw Error() } } })
+  await pick('c')
+  expect(h.disk.soundChoice).toBe('c')
+})
+
+test('a refreshed choice from another window supersedes a pending preview', async () => {
+  const shared = memory(), a = client(shared), b = client(shared), s = createSettingsSession()
+  const entered = gate(), resume = gate(), played: string[] = []
+  Object.assign(a.$, {
+    session: { surfaces: async () => ['terminal'], info: async () => {
+      entered.release()
+      await resume.wait
+      return { platform: 'macos' }
+    } },
+    audio: { play: async ({ asset }: { asset: string }) => { played.push(asset); throw Error() } },
+  })
+  const first = enqueueSetting(a.$, s, { key: 'soundChoice', value: 'a' }, ui, { id: 'a', file: 'assets/a.wav' })
+  await entered.wait
+  await saveSetting(b.$, { key: 'soundChoice', value: 'b' })
+  await refreshSettings(a.$, s, ui)
+  expect(a.atoms.soundChoice).toBe('b')
+  resume.release()
+  await first
+  expect(played).toEqual([])
+  expect(a.notices).toEqual([])
 })
 
 test('HUD and settings use conditional writes and reload external changes on open', async ($, on) => {

@@ -62,6 +62,7 @@
         "saveUnknown": { "type": "string" },
         "displayFailed": { "type": "string" },
         "settingsBusy": { "type": "string" },
+        "previewFailed": { "type": "string" },
         "languageFailed": { "type": "string" },
         "resetFailed": { "type": "string" },
         "sound": {
