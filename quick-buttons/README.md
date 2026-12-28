@@ -143,9 +143,10 @@ Common operations:
   survives plugin updates;
 - **Reorder** — arrange the entries in your topmost layer in the desired
   order; it defines the band order;
-- **Apply** — catalog edits take effect after `/reload-plugins` or a session
-  restart (the folder is read in place). Visibility toggles from the settings
-  pane apply instantly.
+- **Apply** — run `/reload-plugins` or restart the session to apply all catalog
+  edits. The band may pick up changes to global and project files sooner.
+  The mod rereads all layers before running a button and rejects stale
+  actions. Visibility toggles in settings apply instantly.
 
 ## For agents
 
