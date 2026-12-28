@@ -205,30 +205,56 @@ function projectRoot(cwd?: string): string {
   return path.replace(/\/+$/, '') + '/.claude'
 }
 
-export async function readSnapshot($: EngineInterface, cwd?: string): Promise<CatalogSnapshot> {
-  const layers: CatalogLayer[] = []
+type CatalogInput = { path: string; state: 'no-path' | 'absent' | 'error' | 'read'; raw: string }
+type MutableInputs = { global: CatalogInput; project: CatalogInput }
+
+async function readInput($: EngineInterface, path: string, bytes: boolean): Promise<CatalogInput> {
+  if (!path) return { path, state: 'no-path', raw: '' }
+  try {
+    const raw = bytes ? (await $.fs.read(path, { as: 'bytes' })).base64 : await $.fs.read(path)
+    return { path, state: 'read', raw }
+  } catch (error) {
+    return { path, state: /\bENOENT\b/.test(String(error)) ? 'absent' : 'error', raw: '' }
+  }
+}
+
+export async function readMutableInputs($: EngineInterface, cwd?: string): Promise<MutableInputs> {
   const home = await homeDir($)
-  const paths = [`${$.plugin.root}/buttons.json`]
-  if (home) paths.push(`${home}/.claude/quick-buttons.buttons.json`)
-  for (const path of paths) layers.push({ trust: 'trusted', entries: await readCatalog($, path) })
   const root = projectRoot(cwd)
-  const path = root ? `${root}/quick-buttons.json` : ''
-  let status: CatalogSnapshot['status'] = 'unknown'
-  let bytes = ''
-  if (path) {
+  return {
+    global: await readInput($, home ? `${home}/.claude/quick-buttons.buttons.json` : '', false),
+    project: await readInput($, root ? `${root}/quick-buttons.json` : '', true),
+  }
+}
+
+export function resolveInputs(shipped: CatalogEntry[], { global, project }: MutableInputs) {
+  const layers: CatalogLayer[] = [{ trust: 'trusted', entries: shipped }]
+  let reusable = global.state !== 'error' && project.state !== 'error'
+  if (global.state === 'read') {
+    const entries = parseTrusted(global.raw)
+    if (entries) layers.push({ trust: 'trusted', entries })
+    else reusable = false
+  }
+  let status: CatalogSnapshot['status'] = project.state === 'absent' ? 'absent' : 'unknown'
+  if (project.state === 'read') {
+    status = 'invalid'
     try {
-      bytes = (await $.fs.read(path, { as: 'bytes' })).base64
-      status = 'invalid'
-      const raw = JSON.parse(new TextDecoder().decode(decodeBytes(bytes)))
+      const raw = JSON.parse(new TextDecoder().decode(decodeBytes(project.raw)))
       if (Array.isArray(raw?.buttons)) {
         layers.push({ trust: 'project', entries: normalizeCatalog(raw.buttons, true) })
         status = 'present'
       }
-    } catch (error) {
-      if (status === 'unknown' && /\bENOENT\b/.test(String(error))) status = 'absent'
-    }
+    } catch { /* Preserve invalid bytes for observation. */ }
+    if (status === 'invalid') reusable = false
   }
-  return { path, status, bytes, ...resolveCatalog(layers) }
+  const snapshot: CatalogSnapshot = { path: project.path, status, bytes: project.raw, ...resolveCatalog(layers) }
+  return { snapshot, reusable }
+}
+
+// Actions and permission checks always read all layers afresh.
+export async function readSnapshot($: EngineInterface, cwd?: string): Promise<CatalogSnapshot> {
+  const shipped = await readCatalog($, `${$.plugin.root}/buttons.json`)
+  return resolveInputs(shipped ?? [], await readMutableInputs($, cwd)).snapshot
 }
 
 type CommandDecision = { kind: 'blocked'; bytes?: never } |
@@ -456,14 +482,16 @@ export async function updatePermissions($: EngineInterface, op: Operation, now?:
 
 // ---- Catalog loading and command lookup (engine) ----
 
-async function readCatalog($: EngineInterface, path: string): Promise<CatalogEntry[]> {
+function parseTrusted(text: string): CatalogEntry[] | undefined {
   try {
-    const raw = await $.fs.read(path)
-    const parsed = JSON.parse(raw) as { buttons?: unknown }
-    return normalizeCatalog(parsed.buttons)
-  } catch {
-    return []
-  }
+    const parsed = JSON.parse(text)
+    return Array.isArray(parsed?.buttons) ? normalizeCatalog(parsed.buttons) : undefined
+  } catch { return undefined }
+}
+
+async function readCatalog($: EngineInterface, path: string): Promise<CatalogEntry[] | undefined> {
+  try { return parseTrusted(await $.fs.read(path)) }
+  catch { return undefined }
 }
 
 async function homeDir($: EngineInterface): Promise<string | undefined> {
@@ -608,11 +636,11 @@ export function uiStringsFor(
   return { ...base, ...over, label: over.label ?? base.label }
 }
 
-async function loadLocales($: EngineInterface): Promise<Record<string, Partial<UiStrings>>> {
+async function loadLocales($: EngineInterface): Promise<Locales | undefined> {
   try {
     const raw = await $.fs.read(`${$.plugin.root}/locales.json`)
     const parsed = JSON.parse(raw) as unknown
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
     const out: Record<string, Partial<UiStrings>> = {}
     for (const [lg, v] of Object.entries(parsed as Record<string, unknown>)) {
       if (lg.startsWith('$') || typeof v !== 'object' || v === null) continue
@@ -624,8 +652,52 @@ async function loadLocales($: EngineInterface): Promise<Record<string, Partial<U
     }
     return out
   } catch {
-    return {}
+    return undefined
   }
+}
+
+type Locales = Record<string, Partial<UiStrings>>
+interface RenderCache {
+  root: string
+  cwd?: string
+  revision: number
+  last?: { shipped: CatalogEntry[]; inputs: MutableInputs; snapshot: CatalogSnapshot }
+  locales?: Promise<Locales | undefined>
+  shipped?: Promise<CatalogEntry[] | undefined>
+}
+
+export function createRenderCache(root: string, cwd?: string): RenderCache { return { root, cwd, revision: 0 } }
+
+export async function renderLocales($: EngineInterface, cache: RenderCache): Promise<Locales> {
+  const pending = cache.locales ??= loadLocales($)
+  const value = await pending
+  if (!value && cache.locales === pending) cache.locales = undefined
+  return value ?? {}
+}
+
+export async function shippedEntries($: EngineInterface, cache: RenderCache): Promise<CatalogEntry[] | undefined> {
+  const pending = cache.shipped ??= readCatalog($, `${cache.root}/buttons.json`)
+  const value = await pending
+  if (!value && cache.shipped === pending) cache.shipped = undefined
+  return value
+}
+
+function sameInput(a: CatalogInput, b: CatalogInput) {
+  return a.path === b.path && a.state === b.state && a.raw === b.raw
+}
+
+// Never share in-flight mutable reads: each HUD render must observe its own
+// project bytes, even if a newer render has already filled the single slot.
+export async function renderSnapshot($: EngineInterface, cache: RenderCache): Promise<CatalogSnapshot> {
+  const revision = ++cache.revision
+  const shipped = await shippedEntries($, cache)
+  const inputs = await readMutableInputs($, cache.cwd)
+  const last = cache.last
+  if (last && last.shipped === shipped && sameInput(last.inputs.global, inputs.global) &&
+      sameInput(last.inputs.project, inputs.project)) return last.snapshot
+  const { snapshot, reusable } = resolveInputs(shipped ?? [], inputs)
+  if (revision === cache.revision) cache.last = shipped && reusable ? { shipped, inputs, snapshot } : undefined
+  return snapshot
 }
 
 // ---- Visibility state ----
@@ -1207,6 +1279,12 @@ export const register: Register = (on, options) => {
   const permissions = permissionSession()
   const settings = createSettingsSession()
   let projectCwd: string | undefined
+  let cache: RenderCache | undefined
+  function generation(root: string) {
+    if (!cache || cache.root !== root || cache.cwd !== projectCwd) cache = createRenderCache(root, projectCwd)
+    return cache
+  }
+
   const opts = (options ?? {}) as Record<string, unknown>
   const lang = typeof opts.language === 'string' ? opts.language : 'en'
 
@@ -1237,38 +1315,43 @@ export const register: Register = (on, options) => {
     // buttons may only dispatch commands the project itself defines.
     cancel(permissions)
     projectCwd = typeof e.cwd === 'string' ? e.cwd : undefined
+    const initial = cache = createRenderCache($.plugin.root, projectCwd)
     await $.command.register({
       name: 'buttons-config',
       description: 'Open the quick-buttons settings pane',
     })
-    await refreshSettings($, settings, uiStringsFor(await loadLocales($), lang))
+    await refreshSettings($, settings, uiStringsFor(await renderLocales($, initial), lang))
     await updatePermissions($, { kind: 'sweep' })
     return next(e)
   })
 
   on('command.run', { command: 'buttons-config' }, async $ => {
-    const locales = await loadLocales($)
+    const locales = await renderLocales($, generation($.plugin.root))
     await openSettings($, uiStringsFor(locales, lang), settings, permissions, projectCwd, lang)
     return { text: 'quick-buttons: settings pane opened.' }
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const active = generation($.plugin.root)
     const soundOn = (await read($, soundAtom)) ?? true
-    const locales = await loadLocales($)
+    const locales = await renderLocales($, active)
     const ui = uiStringsFor(locales, lang)
-    const snapshot = await readSnapshot($, projectCwd)
+    const snapshot = await renderSnapshot($, active)
+    if (cache !== active) return next(e)
     await observe($, permissions, snapshot, ui)
     const catalog = withSettings(snapshot.entries)
     const disabled = (await read($, disabledAtom)) ?? {}
     const visible = catalog.filter(b => disabled[b.id] !== true)
     const buttons = buttonsFor(visible, lang, show)
-    if (buttons.length === 0) {
+    if (cache !== active || buttons.length === 0) {
       return next(e)
     }
 
     const { Box, Button } = $.ui.resolve(e)
 
-    const send = (b: HudButton) => () => press($, permissions, snapshot, b.id, lang, projectCwd, ui)
+    const send = (b: HudButton) => () => {
+      if (cache === active) return press($, permissions, snapshot, b.id, lang, active.cwd, ui)
+    }
 
     // Prompt buttons on the left, the ⚙ settings button pressed to the right edge.
     const left = buttons.filter(b => b.kind !== 'pane')
@@ -1335,7 +1418,8 @@ export const register: Register = (on, options) => {
   })
 
   // Settings pane submenu: language picker and catalog button toggles.
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    const active = generation($.plugin.root)
     const { Box, Text, Button, Select } = $.ui.resolve(e)
     const rows = await $.config.list()
     const rowFor = (field: string) => rows.find(r => r.key === 'quick-buttons.' + field)
@@ -1346,15 +1430,16 @@ export const register: Register = (on, options) => {
     const disabled = (await read($, disabledAtom)) ?? {}
     const soundOn = (await read($, soundAtom)) ?? true
     await read($, permissionRevision)
-    const settingsSnapshot = await readSnapshot($, projectCwd)
+    const settingsSnapshot = await renderSnapshot($, active)
     const catalog = settingsSnapshot.entries
-    const locales = await loadLocales($)
+    const locales = await renderLocales($, active)
     const ui = uiStringsFor(locales, paneLang)
 
     // Sound picker: every audio file in assets/ becomes an option; the
     // chosen id is resolved against what actually exists.
     const soundChoices = await listSoundChoices($)
     const wantSound = (await read($, soundChoiceAtom)) ?? DEFAULT_SOUND_ID
+    if (cache !== active) return next(e)
     const chosenSound = chooseSound(soundChoices, wantSound)
 
     const combined = { ...BUILTIN_UI, ...locales }

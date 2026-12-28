@@ -463,3 +463,39 @@ for (const inherited of [true, false]) {
     expect(h.notices).toEqual([uiStringsFor(undefined, 'en').blocked])
   })
 }
+
+import { createRenderCache, renderSnapshot } from './register'
+
+test('cached A cannot restore a grant after a stale click observes B', async () => {
+  const h = harness(), cache = createRenderCache('/mod', '/app'), ui = uiStringsFor(undefined, 'en')
+  h.files.set('/mod/buttons.json', '{"buttons":[]}')
+  const a = await renderSnapshot(h.$, cache)
+  await observe(h.$, h.state, a, ui)
+  const click = () => press(h.$, h.state, a, 'a', 'en', '/app', ui)
+  await click()
+  await h.accept(true)
+  expect(h.sent.length).toBe(1)
+  h.files.set(file, config + ' ')
+  await click()
+  h.files.set(file, config)
+  const again = await renderSnapshot(h.$, cache)
+  expect(again).toBe(a)
+  await observe(h.$, h.state, again, ui)
+  await click()
+  expect(h.sent.length).toBe(1)
+  expect(h.state.pending?.action.id).toBe('a')
+  h.files.set(file, config + ' ')
+  await observe(h.$, h.state, await renderSnapshot(h.$, cache), ui)
+  expect(h.state.pending).toBeUndefined()
+})
+
+test('a cached trusted button never executes a changed shipped command', async () => {
+  const h = harness(), cache = createRenderCache('/mod', '/app')
+  h.files.set(file, '{"buttons":[{"id":"a"}]}')
+  h.files.set('/mod/buttons.json', '{"buttons":[{"id":"a","command":"ctx"}]}')
+  const shown = await renderSnapshot(h.$, cache)
+  h.files.set('/mod/buttons.json', '{"buttons":[{"id":"a","command":"other"}]}')
+  expect(await renderSnapshot(h.$, cache)).toBe(shown)
+  await press(h.$, h.state, shown, 'a', 'en', '/app', uiStringsFor(undefined, 'en'))
+  expect(h.sent).toEqual([])
+})
