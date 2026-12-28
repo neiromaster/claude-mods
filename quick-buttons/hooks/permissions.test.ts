@@ -291,7 +291,7 @@ for (const change of ['replace', 'space', 'invalid', 'missing', 'denied', 'hud',
     await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
     const hud = await $.ui.mount({ plugin: 'quick-buttons', component: 'AbovePrompt', surface: 'terminal',
       props: { view: {}, bodyColumns: 100, maxRows: 10, isWorking: false, isCollapsed: false, hasSurvey: false, scroll: { offset: 0, bodyRows: 10 } } })
-    await hud.press({ key: 'a' })
+    await hud.press({ key: 'catalog-button:a' })
     expect(events).toEqual(['quick-buttons-approval'])
     const pane = await $.ui.mount({ plugin: 'quick-buttons', component: 'Pane', requestId: 'quick-buttons-approval', surface: 'terminal',
       props: { title: 'Consent', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} } })
@@ -348,7 +348,7 @@ for (const change of ['replace', 'space', 'invalid', 'missing', 'denied', 'hud',
         resume.release()
         await saving
       }
-      await hud.press({ key: 'a' })
+      await hud.press({ key: 'catalog-button:a' })
       expect(events).toEqual(['quick-buttons-approval', 'quick-buttons-approval'])
       await pane.unmount()
       await hud.unmount()
@@ -358,7 +358,7 @@ for (const change of ['replace', 'space', 'invalid', 'missing', 'denied', 'hud',
     expect(events).toEqual(['quick-buttons-approval', 'Run'])
     await pane.unmount()
     if (change !== 'once') {
-      await hud.press({ key: 'a' })
+      await hud.press({ key: 'catalog-button:a' })
       expect(events).toEqual(['quick-buttons-approval', 'Run', 'Run'])
       await hud.press({ key: 'settings' })
       const settings = await $.ui.mount({ plugin: 'quick-buttons', component: 'Pane', requestId: 'quick-buttons-settings', surface: 'terminal',
@@ -377,10 +377,10 @@ for (const change of ['replace', 'space', 'invalid', 'missing', 'denied', 'hud',
         change === 'missing' || change === 'denied' ? '' : '{"buttons":[{"id":"b","title":"Other"}]}'
       if (change === 'hud') await hud.redraw()
       await settings.redraw()
-      if (change === 'replace') expect(!!await settings.find({ type: 'Button', key: 'b-toggle' })).toBe(true)
+      if (change === 'replace') expect(!!await settings.find({ type: 'Button', key: 'catalog-toggle:b' })).toBe(true)
       data = config
       await hud.redraw()
-      await hud.press({ key: 'a' })
+      await hud.press({ key: 'catalog-button:a' })
       expect(events.slice(-1)).toEqual(['quick-buttons-approval'])
       await count(0)
       await settings.unmount()

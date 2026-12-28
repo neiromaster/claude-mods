@@ -48,7 +48,13 @@ and autocomplete — point `$schema` at it from any of the files.
 Shipped and global buttons still run in one click. A project that only reorders
 an existing button by ID keeps that behavior. A new project ID or any project
 override (including a label or translation) requires confirmation. A later
-ID-only entry cannot undo an override. The settings button stays built in.
+ID-only entry cannot undo an override. The ID `settings` is reserved for the built-in
+settings button. You can use `sound` for a custom action independently of the bell.
+
+For UI automation, catalog buttons now use `catalog-button:<id>` instead of `<id>`.
+Settings rows use `catalog-row:<id>` and their switches use `catalog-toggle:<id>`
+instead of `<id>-toggle`. Built-in keys, catalog IDs, visibility settings and
+saved approvals are unchanged.
 
 The confirmation pane shows the project file, ID, label and exact message or
 command. Quotes and escape sequences make control characters visible; they

@@ -398,6 +398,7 @@ export async function saveSetting($: EngineInterface, intent: Intent): Promise<S
 type SettingAction = { key: 'disabled'; id: string } | { key: 'sound' } | { key: 'soundChoice'; value: string }
 interface SettingsSession {
   revisions: Record<keyof Settings, number>
+  accepted: Record<keyof Settings, number>
   confirmed: Settings
   view: Settings
   pending: Intent[]
@@ -410,7 +411,8 @@ interface SettingsSession {
 
 export function createSettingsSession(): SettingsSession {
   const initial = { disabled: {}, sound: true, soundChoice: DEFAULT_SOUND_ID }
-  return { revisions: { disabled: 0, sound: 0, soundChoice: 0 }, confirmed: initial, view: initial, pending: [], writes: Promise.resolve(),
+  const zeros = { disabled: 0, sound: 0, soundChoice: 0 }
+  return { revisions: { ...zeros }, accepted: { ...zeros }, confirmed: initial, view: initial, pending: [], writes: Promise.resolve(),
     rendered: Promise.resolve(), paneGeneration: 0, changingLanguage: false }
 }
 
@@ -445,47 +447,60 @@ export async function enqueueSetting($: EngineInterface, s: SettingsSession, act
   if (intent.key === 'soundChoice') s.latestChoice = intent
   s.pending.push(intent)
   publishSettings($, s, intent.key, ui)
-  let saved = false
+  let canPreview = false
   s.writes = s.writes.then(async () => {
     const key = intent.key
-    const revision = s.revisions[key]
+    const started = s.revisions[key]
     const result = await saveSetting($, intent)
-    saved = result.status === 'saved'
-    // Store versions are opaque. A refresh during the write may already
-    // have seen another window's later change, so reconcile before publishing.
-    if (revision !== s.revisions[key]) {
-      await refreshKey($, s, key, result.snapshot)
-    } else {
-      s.revisions[key]++
-      s.confirmed = { ...s.confirmed, ...result.snapshot }
-    }
+    const verified = await reconcileSetting($, s, key, started, result)
+    canPreview = result.status === 'saved' && verified
     s.pending.shift()
     if (result.status !== 'saved') notify($, result.status === 'failed' ? ui.saveFailed : ui.saveUnknown)
+    else if (!verified) notify($, ui.displayFailed)
     await publishSettings($, s, intent.key, ui)
   })
   await s.writes
-  if (saved && previewChoice && s.latestChoice === intent) {
+  if (canPreview && previewChoice && s.latestChoice === intent) {
     const current = () => s.latestChoice === intent && s.confirmed.soundChoice === previewChoice.id
     const result = await playSound($, previewChoice, current)
     if (result === 'failed' && current()) notify($, ui.previewFailed)
   }
 }
 
-async function refreshKey($: EngineInterface, s: SettingsSession, key: keyof Settings, fallback?: Partial<Settings>) {
+// These are local request numbers, not ordered store versions. A concurrent
+// reload may already have seen another window's change after our commit.
+async function reconcileSetting($: EngineInterface, s: SettingsSession, key: keyof Settings, started: number, result: SaveResult): Promise<boolean> {
+  if (started === s.revisions[key]) {
+    s.revisions[key]++ // Fence loads started before this save.
+    s.confirmed = { ...s.confirmed, ...result.snapshot }
+    return true
+  }
+  const control = s.revisions[key] + 1
+  const outcome = await refreshKey($, s, key)
+  if (outcome === 'accepted' || s.accepted[key] > control) return true
+
+  // Don't wait for or invalidate a newer load. Prefer any observation made
+  // during the save over its delayed acknowledgement until the next reload.
+  if (s.accepted[key] <= started) s.confirmed = { ...s.confirmed, ...result.snapshot }
+  return false
+}
+
+async function refreshKey($: EngineInterface, s: SettingsSession, key: keyof Settings): Promise<'accepted' | 'failed' | 'superseded'> {
   const revision = ++s.revisions[key]
-  let snapshot = fallback
+  let snapshot: Partial<Settings>
   try {
     snapshot = decodeSetting(key, await $.store.get(key))
-  } catch { /* Keep the last confirmed value if this key is unavailable. */ }
-  if (revision !== s.revisions[key]) return false
-  if (snapshot) s.confirmed = { ...s.confirmed, ...snapshot }
-  return true
+  } catch { return revision === s.revisions[key] ? 'failed' : 'superseded' }
+  if (revision !== s.revisions[key]) return 'superseded'
+  s.accepted[key] = revision
+  s.confirmed = { ...s.confirmed, ...snapshot }
+  return 'accepted'
 }
 
 export async function refreshSettings($: EngineInterface, s: SettingsSession, ui: UiStrings) {
   const keys = ['disabled', 'sound', 'soundChoice'] as const
   await Promise.all(keys.map(async key => {
-    if (await refreshKey($, s, key)) await publishSettings($, s, key, ui)
+    if (await refreshKey($, s, key) !== 'superseded') await publishSettings($, s, key, ui)
   }))
 }
 
@@ -1137,7 +1152,7 @@ export const register: Register = (on, options) => {
       <Box width={e.props.bodyColumns} justifyContent="space-between">
         <Box columnGap={1}>
           {left.map(b => (
-            <Button key={b.id} label={b.label} onPress={send(b)} />
+            <Button key={`catalog-button:${b.id}`} label={b.label} onPress={send(b)} />
           ))}
         </Box>
         <Box columnGap={1}>
@@ -1265,9 +1280,9 @@ export const register: Register = (on, options) => {
             const isOn = disabled[b.id] !== true
             const name = b.titles[paneLang] ?? (b.title || b.id)
             return (
-              <Box key={b.id} paddingLeft={1}>
+              <Box key={`catalog-row:${b.id}`} paddingLeft={1}>
                 <Button
-                  key={`${b.id}-toggle`}
+                  key={`catalog-toggle:${b.id}`}
                   plain
                   onPress={() => enqueueSetting($, settings, { key: 'disabled', id: b.id }, ui)}
                 >
