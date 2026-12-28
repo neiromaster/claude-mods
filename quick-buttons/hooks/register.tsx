@@ -1,212 +1,27 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
+import {
+  actionFor, buttonsFor, decodeBytes, parseTrusted, projectRoot, resolveInputs,
+  type Action, type CatalogEntry, type CatalogInput, type CatalogSnapshot, type HudButton, type MutableInputs,
+} from './catalog'
+import { languageOptions, uiStringsFor, type Locales, type UiStrings } from './locales'
 
 const PANE = 'quick-buttons-settings'
 const SOUND_MIN_MS = 5000
 
-// ---- Catalog (buttons.json) ----
+// ---- Catalog and locale sources ----
 
-export interface CatalogEntry {
-  id: string
-  kind: 'prompt' | 'pane'
-  title: string
-  titles: Record<string, string>
-  text?: string
-  texts?: Record<string, string>
-  command?: string
+async function readCatalog($: EngineInterface, path: string): Promise<CatalogEntry[] | undefined> {
+  try { return parseTrusted(await $.fs.read(path)) }
+  catch { return undefined }
 }
 
-export interface HudButton {
-  id: string
-  kind: CatalogEntry['kind']
-  label: string
-  submit: string
-  command?: string
+async function homeDir($: EngineInterface): Promise<string | undefined> {
+  const win = await $.env.get("USERPROFILE")
+  if (win) return win.replace(/\\/g, '/')
+  const unix = await $.env.get("HOME")
+  return unix ?? undefined
 }
-
-// Strict normalization: invalid entries are dropped, unknown fields are stripped.
-export function normalizeCatalog(raw: unknown, project = false): CatalogEntry[] {
-  if (!Array.isArray(raw)) return []
-  const out: CatalogEntry[] = []
-  for (const item of raw) {
-    if (typeof item !== 'object' || item === null) continue
-    const o = item as Record<string, unknown>
-    // title is optional: an id-only entry inherits the rest from lower layers
-    // at merge time (label falls back to the id while nothing provides one).
-    const id = typeof o.id === 'string' && o.id !== '' ? o.id : undefined
-    if (!id) continue
-    const title = typeof o.title === 'string' ? o.title : ''
-    const titles: Record<string, string> = {}
-    if (typeof o.titles === 'object' && o.titles !== null) {
-      for (const [lg, v] of Object.entries(o.titles as Record<string, unknown>)) {
-        if (typeof v === 'string') titles[lg] = v
-      }
-    }
-    out.push({
-      id,
-      kind: 'prompt',
-      title,
-      titles,
-      text: typeof o.text === 'string' ? o.text : undefined,
-      texts:
-        typeof o.texts === 'object' && o.texts !== null
-          ? (Object.fromEntries(
-              Object.entries(o.texts as Record<string, unknown>).filter(
-                ([, v]) => typeof v === 'string',
-              ),
-            ) as Record<string, string>)
-          : undefined,
-      // An explicit but invalid project command is a blocked action, not
-      // a reorder or permission to fall back to an inherited action.
-      command: typeof o.command === 'string' && o.command !== '' ? o.command
-        : project && 'command' in o ? '' : undefined,
-    })
-  }
-  return out
-}
-
-// show toggles: show[id] === false hides the button; undefined/true and
-// unknown keys keep it. Order follows the catalog.
-// Submit text: texts[lang] -> text -> label in the active language; command beats all.
-export function buttonsFor(
-  catalog: CatalogEntry[],
-  lang: string | undefined,
-  show: Record<string, boolean | undefined> | undefined,
-): HudButton[] {
-  const langKey = lang ?? 'en'
-  const result: HudButton[] = []
-  for (const b of catalog) {
-    if (show?.[b.id] === false) continue
-    const label = b.titles[langKey] ?? (b.title || b.id)
-    const submit = b.command ? '/' + b.command : (b.texts?.[langKey] ?? b.text ?? label)
-    result.push(
-      b.command
-        ? { id: b.id, kind: b.kind, label, submit, command: b.command }
-        : { id: b.id, kind: b.kind, label, submit },
-    )
-  }
-  return result
-}
-
-// Catalog layers: built-in (fallback) -> shipped buttons.json -> global
-// (~/.claude) -> project (.claude). Later layers override scalar fields by
-// id, deep-merge the per-language maps (titles/texts) by language key, and
-// append new ids. The topmost non-empty layer defines the button order; ids
-// found only in lower layers are appended after it, in their own order.
-export function mergeCatalogs(layers: CatalogEntry[][]): CatalogEntry[] {
-  const byId = new Map<string, CatalogEntry>()
-  for (const layer of layers) {
-    for (const b of layer) {
-      const prev = byId.get(b.id)
-      if (!prev) {
-        byId.set(b.id, b)
-        continue
-      }
-      byId.set(b.id, {
-        id: prev.id,
-        kind: b.kind,
-        title: b.title || prev.title,
-        titles: { ...prev.titles, ...b.titles },
-        text: b.text ?? prev.text,
-        texts: b.texts ? { ...(prev.texts ?? {}), ...b.texts } : prev.texts,
-        command: b.command ?? prev.command,
-      })
-    }
-  }
-  // The topmost non-empty layer defines the button order; ids found only in
-  // lower layers are appended after it, in their own order.
-  let orderRef: CatalogEntry[] | undefined
-  for (let i = layers.length - 1; i >= 0; i--) {
-    if (layers[i]!.length > 0) {
-      orderRef = layers[i]!
-      break
-    }
-  }
-  if (!orderRef) return []
-
-  const orderIds = new Set(orderRef.map(b => b.id))
-  const result: CatalogEntry[] = []
-  for (const id of orderIds) {
-    const entry = byId.get(id)
-    if (entry) result.push(entry)
-  }
-  for (const [id, entry] of byId) {
-    if (!orderIds.has(id)) result.push(entry)
-  }
-  return result
-}
-
-// ---- Command trust (project layer) ----
-
-export type CommandTrust = 'trusted' | 'project'
-export type CatalogLayer = { trust: CommandTrust; entries: CatalogEntry[] }
-
-export function resolveCatalog(layers: CatalogLayer[]) {
-  return { entries: mergeCatalogs(layers.map(l => l.entries)), project: projectIds(layers) }
-}
-
-// A layer entry that carries no payload of its own: a pure reorder entry.
-// Anything else — a title, texts, a command — is a definition, not a reorder.
-function isPureReorder(b: CatalogEntry): boolean {
-  return (
-    b.command === undefined &&
-    b.text === undefined &&
-    b.texts === undefined &&
-    b.title === '' &&
-    Object.keys(b.titles).length === 0
-  )
-}
-
-export function projectIds(layers: CatalogLayer[]): Set<string> {
-  const trusted = new Set<string>()
-  const project = new Set<string>()
-  for (const layer of layers) {
-    for (const entry of layer.entries) {
-      if (layer.trust === 'trusted') trusted.add(entry.id)
-      else if (!trusted.has(entry.id) || !isPureReorder(entry)) project.add(entry.id)
-    }
-  }
-  project.delete('settings')
-  return project
-}
-
-type CatalogSnapshot = {
-  path: string
-  bytes: string
-  status: 'present' | 'invalid' | 'absent' | 'unknown'
-  entries: CatalogEntry[]
-  project: Set<string>
-}
-type Action = { id: string; label: string; project: boolean } & (
-  | { kind: 'command'; raw: string; text?: never }
-  | { kind: 'text'; text: string; raw?: never }
-)
-
-export function actionFor(snapshot: CatalogSnapshot, id: string, lang: string): Action | undefined {
-  const entry = snapshot.entries.find(b => b.id === id)
-  if (!entry || id === 'settings') return undefined
-  const button = buttonsFor([entry], lang, undefined)[0]!
-  const common = { id, label: button.label, project: snapshot.project.has(id) }
-  return entry.command !== undefined ? { ...common, kind: 'command', raw: entry.command }
-    : { ...common, kind: 'text', text: button.submit }
-}
-
-function decodeBytes(bytes: string): Uint8Array {
-  const binary = atob(bytes)
-  const out = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
-  return out
-}
-
-function projectRoot(cwd?: string): string {
-  if (!cwd || !/^(?:\/|[A-Za-z]:[\\/])/.test(cwd)) return ''
-  const path = cwd.startsWith('/') ? cwd : cwd.replace(/\\/g, '/')
-  if (path.split('/').some(s => s === '.' || s === '..')) return ''
-  return path.replace(/\/+$/, '') + '/.claude'
-}
-
-type CatalogInput = { path: string; state: 'no-path' | 'absent' | 'error' | 'read'; raw: string }
-type MutableInputs = { global: CatalogInput; project: CatalogInput }
 
 async function readInput($: EngineInterface, path: string, bytes: boolean): Promise<CatalogInput> {
   if (!path) return { path, state: 'no-path', raw: '' }
@@ -227,73 +42,75 @@ export async function readMutableInputs($: EngineInterface, cwd?: string): Promi
   }
 }
 
-export function resolveInputs(shipped: CatalogEntry[], { global, project }: MutableInputs) {
-  const layers: CatalogLayer[] = [{ trust: 'trusted', entries: shipped }]
-  let reusable = global.state !== 'error' && project.state !== 'error'
-  if (global.state === 'read') {
-    const entries = parseTrusted(global.raw)
-    if (entries) layers.push({ trust: 'trusted', entries })
-    else reusable = false
-  }
-  let status: CatalogSnapshot['status'] = project.state === 'absent' ? 'absent' : 'unknown'
-  if (project.state === 'read') {
-    status = 'invalid'
-    try {
-      const raw = JSON.parse(new TextDecoder().decode(decodeBytes(project.raw)))
-      if (Array.isArray(raw?.buttons)) {
-        layers.push({ trust: 'project', entries: normalizeCatalog(raw.buttons, true) })
-        status = 'present'
-      }
-    } catch { /* Preserve invalid bytes for observation. */ }
-    if (status === 'invalid') reusable = false
-  }
-  const snapshot: CatalogSnapshot = { path: project.path, status, bytes: project.raw, ...resolveCatalog(layers) }
-  return { snapshot, reusable }
-}
-
 // Actions and permission checks always read all layers afresh.
 export async function readSnapshot($: EngineInterface, cwd?: string): Promise<CatalogSnapshot> {
   const shipped = await readCatalog($, `${$.plugin.root}/buttons.json`)
   return resolveInputs(shipped ?? [], await readMutableInputs($, cwd)).snapshot
 }
 
-type CommandDecision = { kind: 'blocked'; bytes?: never } |
-  { kind: 'once'; name: string; args: string; path: string; bytes: string }
-
-// The registry groups personal and project commands under 'user'. Even an
-// exact match plus a project file cannot authorize unattended dispatch.
-export async function checkCommand($: EngineInterface, cwd: string | undefined, raw: string): Promise<CommandDecision> {
-  const blocked = { kind: 'blocked' } as const
-  const root = projectRoot(cwd)
-  const match = /^([\w.-]+)(?: ([^\r\n\0]*))?$/.exec(raw)
-  if (!cwd || !root || !match || match[0] !== raw) return blocked
-  const name = match[1]!
-  if (name === '.' || name === '..') return blocked
+async function loadLocales($: EngineInterface): Promise<Locales | undefined> {
   try {
-    const commands = (await $.command.list()).filter(c => c.name === name)
-    if (commands.length !== 1 || commands[0]!.source !== 'user') return blocked
-    const dir = await $.fs.stat(cwd, { resolve: true })
-    if (dir.kind !== 'dir' || !dir.realPath) return blocked
-    const resolved = projectRoot(dir.realPath)
-    if (!resolved) return blocked
-    let path: string | undefined
-    for (const suffix of [`/commands/${name}.md`, `/skills/${name}/SKILL.md`]) {
-      try {
-        const info = await $.fs.stat(root + suffix, { resolve: true })
-        if (path || info.kind !== 'file' || info.isLink !== false ||
-            info.realPath?.replace(/\\/g, '/') !== resolved + suffix) return blocked
-        path = root + suffix
-      } catch (error) {
-        if (!/^(?:Error: )?ENOENT\b/.test(String(error))) return blocked
+    const raw = await $.fs.read(`${$.plugin.root}/locales.json`)
+    const parsed = JSON.parse(raw) as unknown
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+    const out: Record<string, Partial<UiStrings>> = {}
+    for (const [lg, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (lg.startsWith('$') || typeof v !== 'object' || v === null) continue
+      const rec: Partial<UiStrings> = {}
+      for (const [f, s] of Object.entries(v as Record<string, unknown>)) {
+        if (typeof s === 'string') rec[f as keyof UiStrings] = s
       }
+      out[lg] = rec
     }
-    if (!path) return blocked
-    const { base64 } = await $.fs.read(path, { as: 'bytes' })
-    if (typeof base64 !== 'string') return blocked
-    return { kind: 'once', name, args: match[2] ?? '', path, bytes: base64 }
+    return out
   } catch {
-    return blocked
+    return undefined
   }
+}
+
+// ---- Display cache ----
+
+interface RenderCache {
+  root: string
+  cwd?: string
+  revision: number
+  last?: { shipped: CatalogEntry[]; inputs: MutableInputs; snapshot: CatalogSnapshot }
+  locales?: Promise<Locales | undefined>
+  shipped?: Promise<CatalogEntry[] | undefined>
+}
+
+export function createRenderCache(root: string, cwd?: string): RenderCache { return { root, cwd, revision: 0 } }
+
+export async function renderLocales($: EngineInterface, cache: RenderCache): Promise<Locales> {
+  const pending = cache.locales ??= loadLocales($)
+  const value = await pending
+  if (!value && cache.locales === pending) cache.locales = undefined
+  return value ?? {}
+}
+
+export async function shippedEntries($: EngineInterface, cache: RenderCache): Promise<CatalogEntry[] | undefined> {
+  const pending = cache.shipped ??= readCatalog($, `${cache.root}/buttons.json`)
+  const value = await pending
+  if (!value && cache.shipped === pending) cache.shipped = undefined
+  return value
+}
+
+function sameInput(a: CatalogInput, b: CatalogInput) {
+  return a.path === b.path && a.state === b.state && a.raw === b.raw
+}
+
+// Never share in-flight mutable reads: each HUD render must observe its own
+// project bytes, even if a newer render has already filled the single slot.
+export async function renderSnapshot($: EngineInterface, cache: RenderCache): Promise<CatalogSnapshot> {
+  const revision = ++cache.revision
+  const shipped = await shippedEntries($, cache)
+  const inputs = await readMutableInputs($, cache.cwd)
+  const last = cache.last
+  if (last && last.shipped === shipped && sameInput(last.inputs.global, inputs.global) &&
+      sameInput(last.inputs.project, inputs.project)) return last.snapshot
+  const { snapshot, reusable } = resolveInputs(shipped ?? [], inputs)
+  if (revision === cache.revision) cache.last = shipped && reusable ? { shipped, inputs, snapshot } : undefined
+  return snapshot
 }
 
 // ---- Per-button approvals. No prompt or project path is persisted. ----
@@ -480,227 +297,7 @@ export async function updatePermissions($: EngineInterface, op: Operation, now?:
   return op.kind === 'save' ? stale : unavailable
 }
 
-// ---- Catalog loading and command lookup (engine) ----
-
-function parseTrusted(text: string): CatalogEntry[] | undefined {
-  try {
-    const parsed = JSON.parse(text)
-    return Array.isArray(parsed?.buttons) ? normalizeCatalog(parsed.buttons) : undefined
-  } catch { return undefined }
-}
-
-async function readCatalog($: EngineInterface, path: string): Promise<CatalogEntry[] | undefined> {
-  try { return parseTrusted(await $.fs.read(path)) }
-  catch { return undefined }
-}
-
-async function homeDir($: EngineInterface): Promise<string | undefined> {
-  const win = await $.env.get("USERPROFILE")
-  if (win) return win.replace(/\\/g, '/')
-  const unix = await $.env.get("HOME")
-  return unix ?? undefined
-}
-
-// The settings button is built in, it does not live in buttons.json.
-function withSettings(catalog: CatalogEntry[]): CatalogEntry[] {
-  const filtered = catalog.filter(b => b.id !== 'settings')
-  return [
-    ...filtered,
-    {
-      id: 'settings',
-      kind: 'pane' as const,
-      title: 'settings',
-      titles: { ru: '⚙', en: '⚙' },
-    },
-  ]
-}
-
-// ---- Locales (locales.json) ----
-
-export interface UiStrings {
-  on: string
-  off: string
-  language: string
-  close: string
-  settings: string
-  hint: string
-  buttons: string
-  label: string
-  permissionTitle: string
-  sendAsUser: string
-  commandWarning: string
-  sendOnce: string
-  runOnce: string
-  remember: string
-  cancel: string
-  changed: string
-  blocked: string
-  failed: string
-  notSaved: string
-  approvals: string
-  resetProject: string
-  resetAll: string
-  confirmReset: string
-  saveFailed: string
-  saveUnknown: string
-  displayFailed: string
-  settingsBusy: string
-  previewFailed: string
-  languageFailed: string
-  resetFailed: string
-  sound: string
-  [key: `sound${string}`]: string | undefined
-}
-
-// Built-in strings are the fallback; locales.json overrides any field
-// per language. The ru entry is localization data, not code.
-const BUILTIN_UI: Record<string, UiStrings> = {
-  ru: {
-    permissionTitle: 'Проектная кнопка',
-    sendAsUser: 'Отправить от вашего имени',
-    commandWarning: 'Движок может выбрать личную команду с тем же именем.',
-    sendOnce: 'Отправить один раз',
-    runOnce: 'Выполнить один раз',
-    remember: 'Отправить и запомнить',
-    cancel: 'Отмена',
-    changed: 'Действие изменилось. Нажмите снова.',
-    blocked: 'Не удалось проверить команду проекта',
-    failed: 'Ошибка действия кнопки',
-    notSaved: 'Разрешение не сохранено',
-    approvals: 'Разрешения проекта',
-    resetProject: 'Сбросить для проекта',
-    resetAll: 'Сбросить все разрешения',
-    confirmReset: 'Подтвердить сброс для всех проектов',
-    saveFailed: 'Не удалось сохранить настройку. Повторите попытку.',
-    saveUnknown: 'Не удалось проверить сохранение настройки.',
-    displayFailed: 'Не удалось обновить интерфейс. Откройте настройки заново.',
-    settingsBusy: 'Меняется язык. Повторите позже.',
-    previewFailed: 'Не удалось воспроизвести звук',
-    languageFailed: 'Не удалось изменить язык.',
-    resetFailed: 'Не удалось сбросить. Повторите.',
-    on: 'вкл',
-    off: 'выкл',
-    language: 'язык',
-    close: 'закрыть',
-    settings: 'настройки',
-    hint: 'Esc — закрыть · Tab/клик — переключить',
-    buttons: 'кнопки',
-    label: 'Русский',
-    sound: 'звук',
-    soundChime: 'звон',
-    soundNotification: 'уведомление',
-    soundStop: 'стоп',
-  },
-  en: {
-    permissionTitle: 'Project button',
-    sendAsUser: 'Send as you',
-    commandWarning: 'The engine may run a personal command with the same name.',
-    sendOnce: 'Send once',
-    runOnce: 'Run once',
-    remember: 'Send and remember',
-    cancel: 'Cancel',
-    changed: 'Action changed. Click again.',
-    blocked: 'Cannot verify project command',
-    failed: 'Button action failed',
-    notSaved: 'Permission not saved',
-    approvals: 'Project approvals',
-    resetProject: 'Reset this project',
-    resetAll: 'Reset all approvals',
-    confirmReset: 'Confirm reset for all projects',
-    saveFailed: 'Could not save setting. Try again.',
-    saveUnknown: 'Could not verify the saved setting.',
-    displayFailed: 'Could not refresh the display. Reopen settings.',
-    settingsBusy: 'Changing language. Try again shortly.',
-    previewFailed: 'Could not play sound',
-    languageFailed: 'Could not change language.',
-    resetFailed: 'Reset failed. Retry.',
-    on: 'on',
-    off: 'off',
-    language: 'language',
-    close: 'close',
-    settings: 'settings',
-    hint: 'Esc — close · Tab/click — toggle',
-    buttons: 'buttons',
-    label: 'English',
-    sound: 'sound',
-  },
-}
-
-export function uiStringsFor(
-  loaded: Record<string, Partial<UiStrings>> | undefined,
-  lang: string | undefined,
-): UiStrings {
-  const key = lang ?? 'en'
-  const base = BUILTIN_UI[key] ?? { ...BUILTIN_UI.ru!, label: key }
-  const over = (loaded?.[key] ?? {}) as Partial<UiStrings>
-  return { ...base, ...over, label: over.label ?? base.label }
-}
-
-async function loadLocales($: EngineInterface): Promise<Locales | undefined> {
-  try {
-    const raw = await $.fs.read(`${$.plugin.root}/locales.json`)
-    const parsed = JSON.parse(raw) as unknown
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
-    const out: Record<string, Partial<UiStrings>> = {}
-    for (const [lg, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (lg.startsWith('$') || typeof v !== 'object' || v === null) continue
-      const rec: Partial<UiStrings> = {}
-      for (const [f, s] of Object.entries(v as Record<string, unknown>)) {
-        if (typeof s === 'string') rec[f as keyof UiStrings] = s
-      }
-      out[lg] = rec
-    }
-    return out
-  } catch {
-    return undefined
-  }
-}
-
-type Locales = Record<string, Partial<UiStrings>>
-interface RenderCache {
-  root: string
-  cwd?: string
-  revision: number
-  last?: { shipped: CatalogEntry[]; inputs: MutableInputs; snapshot: CatalogSnapshot }
-  locales?: Promise<Locales | undefined>
-  shipped?: Promise<CatalogEntry[] | undefined>
-}
-
-export function createRenderCache(root: string, cwd?: string): RenderCache { return { root, cwd, revision: 0 } }
-
-export async function renderLocales($: EngineInterface, cache: RenderCache): Promise<Locales> {
-  const pending = cache.locales ??= loadLocales($)
-  const value = await pending
-  if (!value && cache.locales === pending) cache.locales = undefined
-  return value ?? {}
-}
-
-export async function shippedEntries($: EngineInterface, cache: RenderCache): Promise<CatalogEntry[] | undefined> {
-  const pending = cache.shipped ??= readCatalog($, `${cache.root}/buttons.json`)
-  const value = await pending
-  if (!value && cache.shipped === pending) cache.shipped = undefined
-  return value
-}
-
-function sameInput(a: CatalogInput, b: CatalogInput) {
-  return a.path === b.path && a.state === b.state && a.raw === b.raw
-}
-
-// Never share in-flight mutable reads: each HUD render must observe its own
-// project bytes, even if a newer render has already filled the single slot.
-export async function renderSnapshot($: EngineInterface, cache: RenderCache): Promise<CatalogSnapshot> {
-  const revision = ++cache.revision
-  const shipped = await shippedEntries($, cache)
-  const inputs = await readMutableInputs($, cache.cwd)
-  const last = cache.last
-  if (last && last.shipped === shipped && sameInput(last.inputs.global, inputs.global) &&
-      sameInput(last.inputs.project, inputs.project)) return last.snapshot
-  const { snapshot, reusable } = resolveInputs(shipped ?? [], inputs)
-  if (revision === cache.revision) cache.last = shipped && reusable ? { shipped, inputs, snapshot } : undefined
-  return snapshot
-}
-
-// ---- Visibility state ----
+// ---- Session settings ----
 
 // Renders reading the atom are subscribed and redraw on writes by themselves.
 const disabledAtom = atom({ plugin: 'quick-buttons', key: 'disabled' } as const, {})
@@ -841,6 +438,24 @@ export async function refreshSettings($: EngineInterface, s: SettingsSession, ui
   }))
 }
 
+// A language write can reload the mod. Finish accepted saves before calling
+// the config writer and don't retitle a pane that was closed in the meantime.
+export async function changeLanguage($: EngineInterface, s: SettingsSession, value: string, ui: UiStrings) {
+  if (s.changingLanguage) { notify($, ui.settingsBusy); return }
+  s.changingLanguage = true
+  const generation = s.paneGeneration
+  try {
+    await s.writes
+    const result = await $.config.set({ key: 'quick-buttons.language', value })
+    if (result.deny !== undefined || typeof result.value !== 'string') {
+      notify($, ui.languageFailed)
+      return
+    }
+    if (generation === s.paneGeneration) return result.value
+  } catch { notify($, ui.languageFailed) }
+  finally { s.changingLanguage = false }
+}
+
 // ---- Completion sounds (auto-discovered in assets/) ----
 
 // Every audio file dropped into assets/ becomes a picker entry; the base
@@ -903,45 +518,6 @@ const soundChoiceAtom = atom(
 
 export function chooseSound(choices: SoundChoice[], want: string): SoundChoice | undefined {
   return choices.find(c => c.id === want) ?? choices.find(c => c.id === DEFAULT_SOUND_ID) ?? choices[0]
-}
-
-// ---- Top-level helpers ($ is traced only through these) ----
-
-async function openSettings($: EngineInterface, ui: UiStrings, settings: SettingsSession, state: PermissionSession, cwd: string | undefined, lang: string): Promise<void> {
-  const generation = ++settings.paneGeneration
-  cancel(state)
-  await refreshSettings($, settings, ui)
-  const snapshot = await readSnapshot($, cwd)
-  await observe($, state, snapshot, ui)
-  await refreshCount($, state, snapshot, lang)
-  if (generation !== settings.paneGeneration) return
-  const opened = await $.ui.open({
-    id: PANE,
-    title: `quick-buttons · ${ui.settings}`,
-    focus: true,
-    closeOnEscape: true,
-  })
-  if (!opened.isPlaced) {
-    $.ui.toast(`quick-buttons: failed to open the pane (${String(opened.reason)})`)
-  }
-}
-
-// A language write can reload the mod. Finish accepted saves before calling
-// the config writer and don't retitle a pane that was closed in the meantime.
-export async function changeLanguage($: EngineInterface, s: SettingsSession, value: string, ui: UiStrings) {
-  if (s.changingLanguage) { notify($, ui.settingsBusy); return }
-  s.changingLanguage = true
-  const generation = s.paneGeneration
-  try {
-    await s.writes
-    const result = await $.config.set({ key: 'quick-buttons.language', value })
-    if (result.deny !== undefined || typeof result.value !== 'string') {
-      notify($, ui.languageFailed)
-      return
-    }
-    if (generation === s.paneGeneration) return result.value
-  } catch { notify($, ui.languageFailed) }
-  finally { s.changingLanguage = false }
 }
 
 type Route = 'skip' | 'engine' | 'linux' | 'windows' | 'wsl'
@@ -1104,6 +680,47 @@ export async function playSound($: EngineInterface, choice: SoundChoice, current
   } catch { return current() ? 'failed' : 'skipped' }
 }
 
+// ---- Project command checks ----
+
+type CommandDecision = { kind: 'blocked'; bytes?: never } |
+  { kind: 'once'; name: string; args: string; path: string; bytes: string }
+
+// The registry groups personal and project commands under 'user'. Even an
+// exact match plus a project file cannot authorize unattended dispatch.
+export async function checkCommand($: EngineInterface, cwd: string | undefined, raw: string): Promise<CommandDecision> {
+  const blocked = { kind: 'blocked' } as const
+  const root = projectRoot(cwd)
+  const match = /^([\w.-]+)(?: ([^\r\n\0]*))?$/.exec(raw)
+  if (!cwd || !root || !match || match[0] !== raw) return blocked
+  const name = match[1]!
+  if (name === '.' || name === '..') return blocked
+  try {
+    const commands = (await $.command.list()).filter(c => c.name === name)
+    if (commands.length !== 1 || commands[0]!.source !== 'user') return blocked
+    const dir = await $.fs.stat(cwd, { resolve: true })
+    if (dir.kind !== 'dir' || !dir.realPath) return blocked
+    const resolved = projectRoot(dir.realPath)
+    if (!resolved) return blocked
+    let path: string | undefined
+    for (const suffix of [`/commands/${name}.md`, `/skills/${name}/SKILL.md`]) {
+      try {
+        const info = await $.fs.stat(root + suffix, { resolve: true })
+        if (path || info.kind !== 'file' || info.isLink !== false ||
+            info.realPath?.replace(/\\/g, '/') !== resolved + suffix) return blocked
+        path = root + suffix
+      } catch (error) {
+        if (!/^(?:Error: )?ENOENT\b/.test(String(error))) return blocked
+      }
+    }
+    if (!path) return blocked
+    const { base64 } = await $.fs.read(path, { as: 'bytes' })
+    if (typeof base64 !== 'string') return blocked
+    return { kind: 'once', name, args: match[2] ?? '', path, bytes: base64 }
+  } catch {
+    return blocked
+  }
+}
+
 // ---- Approval lifecycle. A pending request never leaves this registration. ----
 const APPROVAL = 'quick-buttons-approval'
 type Pending = {
@@ -1214,8 +831,6 @@ export async function confirm($: EngineInterface, state: PermissionSession, toke
   }
 }
 
-const permissionRevision = atom({ plugin: 'quick-buttons', key: 'permissionRevision' } as const, 0)
-
 // Only a transition (including the first observation) touches the store.
 export async function observe($: EngineInterface, state: PermissionSession, snapshot: CatalogSnapshot, ui: UiStrings) {
   const { path, bytes, status } = snapshot
@@ -1271,6 +886,43 @@ export async function resetPermissions($: EngineInterface, state: PermissionSess
     state.suspended = true
     $.ui.toast(ui.resetFailed)
   } finally { state.busy = false }
+}
+
+// ---- UI coordination ----
+
+const permissionRevision = atom({ plugin: 'quick-buttons', key: 'permissionRevision' } as const, 0)
+
+// The settings button is built in, it does not live in buttons.json.
+function withSettings(catalog: CatalogEntry[]): CatalogEntry[] {
+  const filtered = catalog.filter(b => b.id !== 'settings')
+  return [
+    ...filtered,
+    {
+      id: 'settings',
+      kind: 'pane' as const,
+      title: 'settings',
+      titles: { ru: '⚙', en: '⚙' },
+    },
+  ]
+}
+
+async function openSettings($: EngineInterface, ui: UiStrings, settings: SettingsSession, state: PermissionSession, cwd: string | undefined, lang: string): Promise<void> {
+  const generation = ++settings.paneGeneration
+  cancel(state)
+  await refreshSettings($, settings, ui)
+  const snapshot = await readSnapshot($, cwd)
+  await observe($, state, snapshot, ui)
+  await refreshCount($, state, snapshot, lang)
+  if (generation !== settings.paneGeneration) return
+  const opened = await $.ui.open({
+    id: PANE,
+    title: `quick-buttons · ${ui.settings}`,
+    focus: true,
+    closeOnEscape: true,
+  })
+  if (!opened.isPlaced) {
+    $.ui.toast(`quick-buttons: failed to open the pane (${String(opened.reason)})`)
+  }
 }
 
 // ---- Registration ----
@@ -1442,11 +1094,7 @@ export const register: Register = (on, options) => {
     if (cache !== active) return next(e)
     const chosenSound = chooseSound(soundChoices, wantSound)
 
-    const combined = { ...BUILTIN_UI, ...locales }
-    const langOptions = Object.keys(combined).map(code => ({
-      value: code,
-      label: uiStringsFor(locales, code).label,
-    }))
+    const langOptions = languageOptions(locales)
 
     const asking = permissions.confirmReset
     const reset = (all: boolean) => async () => {

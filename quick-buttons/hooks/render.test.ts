@@ -1,5 +1,6 @@
 import { test, expect } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
+import { resolveInputs } from './catalog'
 import { createRenderCache, renderLocales, shippedEntries } from './register'
 
 const shipped = '/mod/buttons.json'
@@ -77,7 +78,7 @@ for (const path of [shipped, locales]) test(`concurrent loads share ${path} only
   expect(h.reads).toEqual([path, path])
 })
 
-import { readMutableInputs, resolveInputs, readSnapshot } from './register'
+import { readMutableInputs, readSnapshot } from './register'
 
 test('raw inputs distinguish absence, errors and byte changes', async () => {
   const h = fixture()
@@ -194,7 +195,8 @@ for (const missing of [false, true]) test(`warm HUD and pane read only mutable i
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('env.get', () => ({ value: '/home' }))
   on('fs.read', (_, e) => {
-    calls.push(e.path)
+    const expected = e.path === project ? 'bytes' : 'text'
+    calls.push(e.as === expected ? e.path : `unexpected ${e.as}: ${e.path}`)
     if (e.path === project) return { value: { base64: btoa('{"buttons":[{"id":"a"}]}') } }
     if (e.path === globalPath) {
       if (missing) throw Error('ENOENT')
@@ -311,4 +313,33 @@ test('a delayed intermediate B is observed even if a newer render hits cached A'
   h.observed.length = 0
   await h.render()
   expect(h.observed.length > 0).toBe(true)
+})
+
+test('warm renders still read the state keys that drive redraws', async () => {
+  const h = captured(), keys: string[] = []
+  const get = h.state.get
+  h.state.get = ref => { keys.push(ref.key); return get(ref) }
+  await h.start()
+  await h.render()
+  keys.length = 0
+  await h.render()
+  expect([...new Set(keys)].sort()).toEqual(['disabled', 'sound'])
+  keys.length = 0
+  await h.render(true)
+  expect([...new Set(keys)].sort()).toEqual(['disabled', 'permissionRevision', 'sound', 'soundChoice'])
+})
+
+test('two registrations keep their own catalog', async () => {
+  const a = captured(), b = captured()
+  for (const [h, title] of [[a, 'FirstOnly'], [b, 'SecondOnly']] as const) {
+    h.files.delete(globalPath)
+    h.files.delete(project)
+    h.files.set(shipped, catalog(title))
+    await h.start()
+    await h.render()
+  }
+  for (const [h, title] of [[a, 'FirstOnly'], [b, 'SecondOnly']] as const) {
+    expect(JSON.stringify(await h.render()).includes(title)).toBe(true)
+    expect(h.reads.filter(p => p === shipped || p === locales)).toEqual([locales, shipped])
+  }
 })
