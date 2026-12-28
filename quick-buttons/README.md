@@ -242,7 +242,9 @@ When a main-loop turn finishes (5s or longer, not interrupted, no subagents),
 the selected completion sound plays. The 🔔/🔕 button in the band or the 🔊
 row in the settings pane toggles sound on/off (persisted in `$.store`); the
 🔊 picker in the settings pane chooses *which* sound plays — selecting an
-entry plays it immediately as a preview.
+entry previews it after saving, even if turn sounds are off. If playback
+reports an error, the picker warns you and keeps your choice. Automatic
+notifications fail silently.
 
 **Sounds are auto-discovered:** every `.wav`, `.mp3`, `.ogg`, `.flac` or
 `.aiff` file in the plugin's `assets/` folder becomes a picker entry, labeled
@@ -251,13 +253,24 @@ with a `sound<Name>` key in `locales.json` (`chime` → `"soundChime"`).
 The choice is stored by sound id, so removing a file simply falls back to
 the shipped `chime.wav`.
 
-On Windows, `$.audio.play` has no player, so the mod plays the file by
-spawning a PowerShell `MediaPlayer` (decodes both wav and mp3). On macOS the
-built-in `$.audio.play` (afplay) is used. On Linux a detached cascade of
-standard players is spawned — mp3-capable first (`mpg123` → `ffplay` →
-`mpv`) for mp3 assets, `paplay` → `aplay` → `pw-play` for the rest. In WSL
-the chosen file plays through `powershell.exe` and WSL interop, falling back
-to the Windows system sound if that fails.
+Each notification uses one playback route:
+
+- macOS, sessions with an app attached, hosted or remote workspaces and
+  unknown platforms use Claude Code's built-in audio. The engine can silently
+  skip a clip. App forwarding requires a PCM WAV of at most 1 MiB. With no
+  attached surface, the mod skips playback.
+- Linux terminals use the first installed player in format order: `mpg123`,
+  `mpg321`, `ffplay`, `mpv`, `paplay`, `pw-play` for MP3; `paplay`, `aplay`,
+  `pw-play`, `ffplay`, `mpv` for WAV; `ffplay`, `mpv`, `pw-play`, `paplay`
+  for other formats. Codec support varies. A player that fails after launch
+  may already have played part of the clip, so the mod doesn't try another.
+- Windows terminals use PowerShell and WPF MediaPlayer. WSL converts the
+  file path with `wslpath -w` first. Only WSL tries a Windows system sound
+  if conversion returns no usable path or the file fails to open before
+  playback. A timeout or an ambiguous failure doesn't trigger a second sound.
+
+The hook waits for external players, with an eight-second budget shared by
+all process calls for one notification. Long clips may be cut short.
 
 ## Setup
 

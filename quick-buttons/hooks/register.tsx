@@ -517,6 +517,7 @@ export interface UiStrings {
   saveUnknown: string
   displayFailed: string
   settingsBusy: string
+  previewFailed: string
   languageFailed: string
   resetFailed: string
   sound: string
@@ -546,6 +547,7 @@ const BUILTIN_UI: Record<string, UiStrings> = {
     saveUnknown: 'Не удалось проверить сохранение настройки.',
     displayFailed: 'Не удалось обновить интерфейс. Откройте настройки заново.',
     settingsBusy: 'Меняется язык. Повторите позже.',
+    previewFailed: 'Не удалось воспроизвести звук',
     languageFailed: 'Не удалось изменить язык.',
     resetFailed: 'Не удалось сбросить. Повторите.',
     on: 'вкл',
@@ -581,6 +583,7 @@ const BUILTIN_UI: Record<string, UiStrings> = {
     saveUnknown: 'Could not verify the saved setting.',
     displayFailed: 'Could not refresh the display. Reopen settings.',
     settingsBusy: 'Changing language. Try again shortly.',
+    previewFailed: 'Could not play sound',
     languageFailed: 'Could not change language.',
     resetFailed: 'Reset failed. Retry.',
     on: 'on',
@@ -718,7 +721,7 @@ export async function enqueueSetting($: EngineInterface, s: SettingsSession, act
   if (s.changingLanguage) return notify($, ui.settingsBusy)
   const intent: Intent = action.key === 'disabled'
     ? { ...action, value: s.view.disabled[action.id] !== true }
-    : action.key === 'sound' ? { ...action, value: !s.view.sound } : action
+    : action.key === 'sound' ? { ...action, value: !s.view.sound } : { ...action }
   if (intent.key === 'soundChoice') s.latestChoice = intent
   s.pending.push(intent)
   publishSettings($, s, intent.key, ui)
@@ -742,7 +745,9 @@ export async function enqueueSetting($: EngineInterface, s: SettingsSession, act
   })
   await s.writes
   if (saved && previewChoice && s.latestChoice === intent) {
-    await playCompletionSound($, previewChoice).catch(() => {})
+    const current = () => s.latestChoice === intent && s.confirmed.soundChoice === previewChoice.id
+    const result = await playSound($, previewChoice, current)
+    if (result === 'failed' && current()) notify($, ui.previewFailed)
   }
 }
 
@@ -867,10 +872,68 @@ export async function changeLanguage($: EngineInterface, s: SettingsSession, val
   finally { s.changingLanguage = false }
 }
 
-// $.audio.play has no player on Windows terminals (it resolves as "skipped"),
-// so the chime is played by a spawned PowerShell MediaPlayer instead. The
-// caller must await this: the engine reaps children still running when the
-// hook's dispatch completes.
+type Route = 'skip' | 'engine' | 'linux' | 'windows' | 'wsl'
+type Playback = 'done' | 'skipped' | 'failed'
+type Current = () => boolean
+
+export async function audioRoute($: EngineInterface): Promise<Route> {
+  try {
+    const surfaces = await $.session.surfaces()
+    if (!surfaces.length) return 'skip'
+    if (surfaces.some(s => s !== 'terminal')) return 'engine'
+    const { platform, isHosted, isWorkspaceRemote } = await $.session.info()
+    if (!isHosted && !isWorkspaceRemote && (platform === 'linux' || platform === 'windows' || platform === 'wsl')) {
+      const attached = await $.session.surfaces()
+      if (!attached.length) return 'skip'
+      return attached.every(s => s === 'terminal') ? platform : 'engine'
+    }
+  } catch { /* Don't start a local process without a known terminal platform. */ }
+  return 'engine'
+}
+
+export async function playEngine($: EngineInterface, choice: SoundChoice, current: Current): Promise<Playback> {
+  if (!current()) return 'skipped'
+  try {
+    await $.audio.play({ asset: choice.file })
+    return 'done' // The engine may also have skipped the clip. Never retry it.
+  } catch { return 'failed' }
+}
+
+const AUDIO_LIMIT_MS = 8000
+type RunContext = { deadline: number; current: Current }
+
+async function runAudio($: EngineInterface, ctx: RunContext, argv: string[] | ((ms: number) => string[])) {
+  // Preparing the encoded script can consume the last of the budget.
+  if (typeof argv === 'function') {
+    const remaining = Math.min(AUDIO_LIMIT_MS, ctx.deadline - await $.clock.now())
+    if (!ctx.current()) return undefined
+    if (!(remaining > 0)) throw Error('Audio deadline reached')
+    argv = argv(remaining)
+  }
+  const timeoutMs = Math.min(AUDIO_LIMIT_MS, ctx.deadline - await $.clock.now())
+  if (!ctx.current()) return undefined
+  if (!(timeoutMs > 0)) throw Error('Audio deadline reached')
+  return $.process.run(argv, { cwd: $.plugin.root, timeoutMs })
+}
+
+export async function playLinux($: EngineInterface, choice: SoundChoice, ctx: RunContext): Promise<Playback> {
+  const candidates = /\.mp3$/i.test(choice.file) ? ['mpg123', 'mpg321', 'ffplay', 'mpv', 'paplay', 'pw-play']
+    : /\.wav$/i.test(choice.file) ? ['paplay', 'aplay', 'pw-play', 'ffplay', 'mpv']
+    : ['ffplay', 'mpv', 'pw-play', 'paplay']
+  // Probe only. Neither the asset path nor the probe's output becomes shell code.
+  const probe = await runAudio($, ctx, ['sh', '-c',
+    'for p do if command -v "$p" >/dev/null 2>&1; then printf "%s\\n" "$p"; fi; done', 'sh', ...candidates])
+  if (!probe) return 'skipped'
+  if (probe.exitCode !== 0 || probe.isStdoutTruncated) return 'failed'
+  const available = new Set(probe.stdout.split('\n'))
+  const player = candidates.find(name => available.has(name))
+  if (!player) return 'failed'
+  const args = player === 'ffplay' ? ['-nodisp', '-autoexit', '-loglevel', 'quiet']
+    : player === 'mpv' ? ['--no-video', '--no-terminal', '--no-config'] : []
+  const result = await runAudio($, ctx, [player, ...args, `${$.plugin.root}/${choice.file}`])
+  return !result ? 'skipped' : result.exitCode === 0 ? 'done' : 'failed'
+}
+
 function toPsBase64(script: string): string {
   const bytes = new Uint8Array(script.length * 2)
   for (let i = 0; i < script.length; i++) {
@@ -890,85 +953,83 @@ function toBase64(text: string): string {
   return btoa(bin)
 }
 
-async function playWindowsAsset($: EngineInterface, file: string, exe = 'powershell'): Promise<void> {
-  const path = `${$.plugin.root.replace(/\\/g, '/')}/${file}`
-  // The path never appears as PowerShell source text: it travels as a
-  // base64 constant (whose alphabet cannot break out of the string) and is
-  // decoded at runtime, so a hostile asset filename cannot inject commands.
-  const b64 = toBase64(path)
-  // MediaPlayer decodes wav and mp3 natively; the sleep must outlast the
-  // track, and mp3 assets are typically longer than the old wav chime.
-  const ms = /\.mp3$/i.test(path) ? 3600 : 1800
-  const script =
-    `Add-Type -AssemblyName PresentationCore; ` +
-    `$m = New-Object System.Windows.Media.MediaPlayer; ` +
-    `$m.Open([uri][Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))); ` +
-    `$m.Play(); Start-Sleep -Milliseconds ${ms}`
-  // The spawn returns a stream; iterating it to the end waits for the child
-  // process to exit. Fire-and-forget spawns get reaped by the engine when the
-  // hook's dispatch completes, which kills the player before it plays.
-  const stream = $.process.spawn({
-    argv: [exe, '-NoProfile', '-NonInteractive', '-EncodedCommand', toPsBase64(script)],
-  })
-  for await (const chunk of stream) {
-    void chunk
+// Run the WPF dispatcher on the STA thread. Only a failure reported before
+// calling Play is safe to distinguish from an interrupted or partial clip.
+export async function playMedia($: EngineInterface, path: string, wsl: boolean, ctx: RunContext): Promise<Playback | 'unopened'> {
+  const script = (ms: number) => `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore
+$path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${toBase64(path)}'))
+$m = New-Object System.Windows.Media.MediaPlayer
+$frame = New-Object System.Windows.Threading.DispatcherFrame
+$timer = New-Object System.Windows.Threading.DispatcherTimer
+$state = @{ attempted = $false; code = 1 }
+$opened = [EventHandler]{
+  if ($frame.Continue -and !$state.attempted) {
+    $state.attempted = $true
+    try { $m.Play() } catch { $frame.Continue = $false }
   }
 }
+$ended = [EventHandler]{
+  if ($state.attempted) { $state.code = 0 }
+  $frame.Continue = $false
+}
+$failed = [System.EventHandler[System.Windows.Media.ExceptionEventArgs]]{
+  if (!$state.attempted) { $state.code = 21 }
+  $frame.Continue = $false
+}
+try {
+  $m.add_MediaOpened($opened)
+  $m.add_MediaEnded($ended)
+  $m.add_MediaFailed($failed)
+  $timer.Interval = [TimeSpan]::FromMilliseconds(${Math.max(1, ms - 250)})
+  $timer.add_Tick({ $frame.Continue = $false })
+  $timer.Start()
+  $m.Open([Uri]::new($path, [UriKind]::Absolute))
+  [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+} finally {
+  $timer.Stop()
+  $m.remove_MediaOpened($opened)
+  $m.remove_MediaEnded($ended)
+  $m.remove_MediaFailed($failed)
+  $m.Close()
+}
+if ($state.code -eq 21) { [Console]::WriteLine('QB_OPEN_FAILED') }
+exit $state.code`
+  const result = await runAudio($, ctx, ms => [wsl ? 'powershell.exe' : 'powershell',
+    '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', toPsBase64(script(ms))])
+  if (!result) return 'skipped'
+  if (result.exitCode === 21 && !result.isStdoutTruncated && /^QB_OPEN_FAILED(?:\r?\n)?$/.test(result.stdout)) return 'unopened'
+  return result.exitCode === 0 ? 'done' : 'failed'
+}
 
-// Play the chosen asset on the current platform. Windows plays through
-// MediaPlayer (no $.audio.play player on Windows terminals); WSL reaches
-// MediaPlayer through interop and falls back to the Windows system sound;
-// macOS uses $.audio.play (afplay); native Linux spawns a detached cascade
-// of standard players, trying mp3-capable ones first for mp3 assets.
-async function playCompletionSound($: EngineInterface, choice: SoundChoice): Promise<void> {
-  const os = (await $.env.get('OS')) ?? ''
-  if (os === 'Windows_NT') {
-    await playWindowsAsset($, choice.file)
-    return
+async function playWsl($: EngineInterface, choice: SoundChoice, ctx: RunContext): Promise<Playback> {
+  const converted = await runAudio($, ctx, ['wslpath', '-w', `${$.plugin.root}/${choice.file}`])
+  if (!converted) return 'skipped'
+  const path = converted.stdout.replace(/\r?\n$/, '')
+  const absolute = /^(?:[a-z]:\\|\\\\[^\\/]+\\[^\\/]+\\).+/i.test(path)
+  if (converted.exitCode === 0 && !converted.isStdoutTruncated && absolute && !/[\x00-\x1f\x7f]/.test(path)) {
+    const result = await playMedia($, path, true, ctx)
+    if (result !== 'unopened') return result
   }
-  const wsl = await $.env.get('WSL_DISTRO_NAME')
-  if (wsl) {
-    try {
-      await playWindowsAsset($, choice.file, 'powershell.exe')
-    } catch {
-      void (async () => {
-        try {
-          await $.process.spawn({
-            argv: [
-              'powershell.exe',
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              '[System.Media.SystemSounds]::Asterisk.Play(); Start-Sleep -Milliseconds 700',
-            ],
-          })
-        } catch {
-          // best-effort
-        }
-      })()
-    }
-    return
-  }
-  // Native Linux: detached cascade; macOS also reaches the last line, where
-  // $.audio.play (afplay) plays the file.
-  const isMp3 = /\.mp3$/i.test(choice.file)
-  const cascade = isMp3
-    ? 'nohup mpg123 "$1" >/dev/null 2>&1 || nohup mpg321 "$1" >/dev/null 2>&1 || nohup ffplay -nodisp -autoexit -loglevel quiet "$1" >/dev/null 2>&1 || nohup mpv --no-video "$1" >/dev/null 2>&1 || nohup paplay "$1" >/dev/null 2>&1 || nohup pw-play "$1" >/dev/null 2>&1 || true'
-    : 'nohup paplay "$1" >/dev/null 2>&1 || nohup aplay "$1" >/dev/null 2>&1 || nohup pw-play "$1" >/dev/null 2>&1 || true'
-  void (async () => {
-    try {
-      await $.process.spawn({
-        argv: ['sh', '-c', cascade, 'sh', `${$.plugin.root.replace(/\\/g, '/')}/${choice.file}`],
-      })
-    } catch {
-      // best-effort
-    }
-  })()
+  // SystemSound.Play is asynchronous. Keep the interop process alive briefly.
+  const fallback = await runAudio($, ctx, ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+    "$ErrorActionPreference='Stop'; [System.Media.SystemSounds]::Asterisk.Play(); Start-Sleep -Milliseconds 700"])
+  return !fallback ? 'skipped' : fallback.exitCode === 0 ? 'done' : 'failed'
+}
+
+export async function playSound($: EngineInterface, choice: SoundChoice, current: Current): Promise<Playback> {
   try {
-    await $.audio.play({ asset: choice.file })
-  } catch {
-    // macOS path; Linux plays via the cascade above
-  }
+    const route = await audioRoute($)
+    if (route === 'skip' || !current()) return 'skipped'
+    if (route === 'engine') return await playEngine($, choice, current)
+    const ctx = { deadline: await $.clock.now() + AUDIO_LIMIT_MS, current }
+    if (route === 'linux') return await playLinux($, choice, ctx)
+    if (route === 'wsl') return await playWsl($, choice, ctx)
+    const path = `${$.plugin.root}/${choice.file}`.replace(/\//g, '\\')
+    const result = await playMedia($, path, false, ctx)
+    return result === 'unopened' ? 'failed' : result
+  } catch { return current() ? 'failed' : 'skipped' }
 }
 
 // ---- Approval lifecycle. A pending request never leaves this registration. ----
@@ -1160,18 +1221,14 @@ export const register: Register = (on, options) => {
   // and nested-loop ends also raise this event. Skipped: aborted turns (the
   // person interrupted, so they are present) and turns under the threshold.
   on('turn.complete', async ($, e, next) => {
-    const soundOn = (await read($, soundAtom)) ?? true
-    if (!soundOn || e.agentId || e.isAborted || e.durationMs < SOUND_MIN_MS) {
-      return next(e)
-    }
-    const choices = await listSoundChoices($)
-    const want = (await read($, soundChoiceAtom)) ?? DEFAULT_SOUND_ID
-    const choice = chooseSound(choices, want)
-    if (choice) {
-      await playCompletionSound($, choice).catch(err => {
-        $.ui.toast(`quick-buttons: chime failed (${String(err)})`)
-      })
-    }
+    try {
+      if (!e.agentId && !e.isAborted && e.durationMs >= SOUND_MIN_MS && (await read($, soundAtom) ?? true)) {
+        const choices = await listSoundChoices($)
+        const want = (await read($, soundChoiceAtom)) ?? DEFAULT_SOUND_ID
+        const choice = chooseSound(choices, want)
+        if (choice) await playSound($, choice, () => true)
+      }
+    } catch { /* An optional notification must not interrupt the turn. */ }
     return next(e)
   })
 
