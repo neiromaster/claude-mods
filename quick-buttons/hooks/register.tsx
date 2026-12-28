@@ -525,10 +525,10 @@ export async function changeLanguage($: EngineInterface, s: SettingsSession, val
 // ---- Completion sounds (auto-discovered in assets/) ----
 
 // Every audio file dropped into assets/ becomes a picker entry; the base
-// name is the choice id (chime.wav -> 'chime'). locales.json may override
-// the picker label per language with a sound<Name> key (chime -> soundChime).
+// name is the choice id (attention.wav -> 'attention'). locales.json may override
+// the picker label per language with a sound<Name> key (attention -> soundAttention).
 const SOUND_EXTENSIONS = new Set(['.wav', '.mp3', '.ogg', '.flac', '.aiff'])
-const DEFAULT_SOUND_ID = 'chime'
+const DEFAULT_SOUND_ID = 'attention'
 
 interface SoundChoice {
   id: string

@@ -2,6 +2,8 @@
 
 A marketplace for Claude Code mods. [Quick Buttons](quick-buttons/README.md) adds configurable prompt buttons, a settings pane and a completion sound.
 
+See the [Quick Buttons changelog](quick-buttons/CHANGELOG.md) for breaking changes and [update instructions](quick-buttons/README.md#update).
+
 ## Check a working copy
 
 Use Git and Node.js 24 LTS with npm on macOS or Linux. From the repository root:
@@ -16,6 +18,23 @@ npm run check
 GitHub Actions runs the same commands for pull requests targeting `main` and pushes to `main`. The `quality` job runs the checker tests, parses tracked and new non-ignored JSON files, validates local Draft 7 schemas and their data, validates the marketplace, then validates and tests each mod. Run it in a trusted checkout: mod tests execute code.
 
 The check fails on TypeScript errors reported as warnings by `claude plugin validate`, even when the CLI exits successfully. It does not run a separate `tsc` check. Metadata warnings such as a missing author or icon remain visible but don't block the job.
+
+## Verify the Quick Buttons 2.0.0 upgrade
+
+After `npm ci`, run `node scripts/check-upgrade.mjs` in a trusted checkout
+with full Git history (including `9f0ffd3` and `b1d4583`). This separate release
+check requires `sandbox-exec` on macOS or `unshare` with user and network
+namespaces enabled on Linux. Use an unmanaged test machine. Temporary profiles
+do not isolate machine policy. The check stops if it detects local managed
+settings files or cannot start the sandbox. It never disables policy.
+
+The check builds a temporary Git marketplace from historical snapshots and
+an explicit list of current files, including uncommitted changes. It uses
+throwaway profiles and a local Git remote, without fetching missing history.
+It checks that an unchanged version leaves the old installation in place,
+then verifies the upgrade, a repeat update and a fresh install against the
+candidate bytes and confirms that the plugin is enabled. It does not open a model session or test the transfer of a
+real user's settings. Plugin tests cover older settings with synthetic data.
 
 ## Add a mod
 

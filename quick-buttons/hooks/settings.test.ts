@@ -325,7 +325,7 @@ test('refresh reconciles two windows and a restart without writing defaults', as
   const m = memory({ disabled: { foreign: true, bad: 2 }, soundChoice: '', sound: 0 })
   const a = client(m), b = client(m), s = createSettingsSession()
   await refreshSettings(a.$, s, ui)
-  expect(a.atoms).toEqual({ disabled: { foreign: true }, sound: true, soundChoice: 'chime' })
+  expect(a.atoms).toEqual({ disabled: { foreign: true }, sound: true, soundChoice: 'attention' })
   expect(m.writes).toEqual([])
   await saveSetting(b.$, hide('b'))
   const get = m.store.get
@@ -592,4 +592,52 @@ test('one session can save while another session is waiting for storage', async 
     await saving
   }
   expect(a.disk.disabled).toEqual({ a: true })
+})
+
+test('upgrade preserves muted sound, visibility and language', { options: { language: 'ru', show_settings: false } }, async ($, on) => {
+  const m = memory({ disabled: { a: true }, sound: false, soundChoice: 'stop' })
+  const opened: string[] = [], played: unknown[] = []
+  on('command.register', () => ({ value: { command: 'buttons-config' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.surfaces', () => ({ value: ['desktop'] }))
+  on('env.get', () => ({ value: undefined }))
+  on('fs.read', (_, e) => {
+    if (e.path.endsWith('/quick-buttons.json')) throw Error('ENOENT')
+    return { value: e.path.endsWith('/buttons.json') ? '{"buttons":[{"id":"a"},{"id":"b"}]}' : '{}' }
+  })
+  // Include a sound sorted before attention so first-file fallback cannot mask a wrong default.
+  on('fs.list', () => ({ value: ['alert.wav', 'celesta.wav', 'attention.wav'].map(name =>
+    ({ name, kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })) }))
+  on('config.list', () => ({ value: [{ key: 'quick-buttons.language', label: 'Language', kind: 'choice',
+    provider: { plugin: 'quick-buttons', tier: 'user' }, isLocked: false, value: 'ru' }] }))
+  on('store.get', (_, e) => m.store.get(e.key, { isVersioned: true }))
+  on('store.set', async (_, e) => ({ value: await m.store.set(e.key, e.value, { ifVersion: e.ifVersion! }) }))
+  on('clock.now', () => ({ value: 10000000000 }))
+  on('ui.open', (_, e) => { opened.push(e.id); return { value: { isPlaced: true } } })
+  on('audio.play', (_, e) => { played.push(e.clip.asset); return { value: undefined } })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  await $.turn.complete({ turnId: 'done', answer: '', durationMs: 6000, isAborted: false, reason: 'answer' })
+  const hud = await $.ui.mount({ plugin: 'quick-buttons', component: 'AbovePrompt', surface: 'terminal',
+    props: { view: {}, bodyColumns: 100, maxRows: 10, isWorking: false, isCollapsed: false, hasSurvey: false, scroll: { offset: 0, bodyRows: 10 } } })
+  expect(!!await hud.find({ type: 'Button', key: 'catalog-button:b' })).toBe(true)
+  expect(!!await hud.find({ type: 'Button', key: 'catalog-button:a' })).toBe(false)
+  expect(!!await hud.find({ type: 'Button', key: 'settings' })).toBe(false)
+  expect((await hud.find({ type: 'Button', key: 'sound' }))?.props.label).toBe('🔕')
+  await $.command.run({ command: 'buttons-config', args: '', origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 100 } })
+  const pane = await $.ui.mount({ plugin: 'quick-buttons', component: 'Pane', requestId: 'quick-buttons-settings', surface: 'terminal',
+    props: { title: 'Settings', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} } })
+  expect(!!await pane.find({ type: 'Text', text: /КНОПКИ/ })).toBe(true)
+  expect((await pane.find({ type: 'Select', key: 'sound-choice' }))?.props.value).toBe('attention')
+  expect(played).toEqual([])
+  expect(m.writes.filter(k => k !== 'buttonPermissions.v1')).toEqual([])
+  m.writes.length = 0
+  await pane.select({ key: 'sound-choice', value: 'celesta' })
+  expect(m.writes).toEqual(['soundChoice'])
+  expect(m.disk.soundChoice).toBe('celesta')
+  expect(played).toEqual(['assets/celesta.wav'])
+  expect(opened).toEqual(['quick-buttons-settings'])
+  await pane.unmount()
+  await hud.unmount()
 })
