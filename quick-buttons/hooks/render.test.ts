@@ -246,9 +246,10 @@ for (const missing of [false, true]) test(`warm HUD and pane read only mutable i
 
 type Handler = ($: EngineInterface, e: object, next: () => Promise<string>) => Promise<unknown>
 function captured() {
-  let start!: Handler, hud!: Handler, pane!: Handler
+  let start!: Handler, open!: Handler, hud!: Handler, pane!: Handler
   register(((name: string, match: Handler | { component: string; requestId?: string }, fn: Handler) => {
     if (name === 'session.start' && typeof match === 'function') start = match
+    if (name === 'command.run') open = fn
     if (name !== 'ui.render' || typeof match === 'function') return
     if (match.component === 'AbovePrompt') hud = fn
     if (match.requestId === 'quick-buttons-settings') pane = fn
@@ -261,7 +262,7 @@ function captured() {
     store: { get: async (key: string) => { observed.push(key); return { value: undefined, version: 0 } }, set: async () => ({ isSet: true }) },
     command: { register: async () => {} }, ui: { resolve: () => ({ Box: 'Box', Button: 'Button', Text: 'Text', Select: 'Select' }), toast: () => {} } })
   const next = async () => 'next'
-  return { ...h, observed, state, plugin, start: (cwd = '/app') => start(h.$, { cwd }, next),
+  return { ...h, observed, state, plugin, open: () => open(h.$, {}, next), start: (cwd = '/app') => start(h.$, { cwd }, next),
     render: (settings = false) => (settings ? pane : hud)(h.$, { props: { bodyColumns: 100 } }, next) }
 }
 
@@ -296,13 +297,13 @@ for (const pane of [false, true]) test(`restart during last atom read suppresses
   expect(await old).toBe('next')
 })
 
-test('a delayed intermediate B is observed even if a newer render hits cached A', async () => {
+for (const pane of [false, true]) test(`delayed B is observed despite cached A (pane: ${pane})`, async () => {
   const h = captured()
   await h.start()
   await h.render()
   h.observed.length = 0
   h.files.set(project, catalog('changed'))
-  const hold = delayRead(h, project), b = h.render()
+  const hold = delayRead(h, project), b = h.render(pane)
   await hold.entered
   h.files.set(project, catalog('project'))
   await h.render()
@@ -342,4 +343,52 @@ test('two registrations keep their own catalog', async () => {
     expect(JSON.stringify(await h.render()).includes(title)).toBe(true)
     expect(h.reads.filter(p => p === shipped || p === locales)).toEqual([locales, shipped])
   }
+})
+
+test('warm pane does not poll permissions', async () => {
+  const h = captured()
+  await h.start()
+  await h.render(true)
+  h.reads.length = h.observed.length = 0
+  await h.render(true)
+  expect(h.reads).toEqual([globalPath, project])
+  expect(h.observed).toEqual([])
+})
+
+test('restart during a pane count suppresses the old tree', async () => {
+  const h = captured(), entered = gate(), resume = gate()
+  await h.start()
+  await h.render()
+  let first = true
+  Object.assign(h.$.store, { get: async () => {
+    if (first) {
+      first = false
+      entered.release()
+      await resume.wait
+    }
+    return { value: undefined, version: 0 }
+  } })
+  const old = h.render(true)
+  await entered.wait
+  await h.start('/other')
+  resume.release()
+  expect(await old).toBe('next')
+})
+
+test('settings opening cannot cross a session restart', async () => {
+  const h = captured(), opened: string[] = []
+  Object.assign(h.$.ui, { open: async ({ id }: { id: string }) => {
+    opened.push(id)
+    return { isPlaced: true }
+  } })
+  await h.start()
+  const hold = delayRead(h, project), old = h.open()
+  await hold.entered
+  await h.start('/other')
+  await h.render()
+  h.observed.length = 0
+  hold.release()
+  await old
+  expect(opened).toEqual([])
+  expect(h.observed).toEqual([])
 })

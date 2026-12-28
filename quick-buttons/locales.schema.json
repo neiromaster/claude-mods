@@ -54,6 +54,7 @@
         "blocked": { "type": "string" },
         "failed": { "type": "string" },
         "notSaved": { "type": "string" },
+        "permissionUnknown": { "type": "string" },
         "approvals": { "type": "string" },
         "resetProject": { "type": "string" },
         "resetAll": { "type": "string" },
