@@ -1,6 +1,8 @@
 import { test, expect } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
-import { projectIds, normalizeCatalog, readSnapshot, actionFor } from './register'
+import { projectIds, normalizeCatalog, actionFor } from './catalog'
+import { uiStringsFor } from './locales'
+import { readSnapshot } from './register'
 
 const bytes = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)))
 const file = '/app/.claude/quick-buttons.json'
@@ -173,7 +175,7 @@ test('CAS cannot resurrect grants after reset or overwrite concurrent grants', a
   expect((await updatePermissions(m.$, { kind: 'reset' }, now)).kind).toBe('unavailable')
 })
 
-import { press, confirm, preview, permissionSession, cancel, uiStringsFor } from './register'
+import { press, confirm, preview, permissionSession, cancel } from './register'
 
 function harness(mem = memory()) {
   const f = commandFixture()
@@ -498,4 +500,14 @@ test('a cached trusted button never executes a changed shipped command', async (
   expect(await renderSnapshot(h.$, cache)).toBe(shown)
   await press(h.$, h.state, shown, 'a', 'en', '/app', uiStringsFor(undefined, 'en'))
   expect(h.sent).toEqual([])
+})
+
+test('closing another session does not consume a pending approval', async () => {
+  const a = harness(), b = harness(a.mem)
+  await a.click()
+  expect(b.state.pending).toBeUndefined()
+  cancel(b.state)
+  await a.accept()
+  expect(a.sent).toEqual([{ text: 'Run', asUser: true }])
+  expect(b.sent).toEqual([])
 })

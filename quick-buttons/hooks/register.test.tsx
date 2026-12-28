@@ -1,19 +1,16 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
-
 import {
   buttonsFor,
-  chooseSound,
   projectIds,
-  listSoundChoices,
   mergeCatalogs,
   normalizeCatalog,
   resolveCatalog,
-  soundLabel,
-  uiStringsFor,
   type CatalogEntry,
   type CatalogLayer,
-} from './register'
+} from './catalog'
+import { uiStringsFor } from './locales'
+import { chooseSound, listSoundChoices, soundLabel } from './register'
 
 function catalogLayers(project: unknown[]): CatalogLayer[] {
   return [

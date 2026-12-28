@@ -1,5 +1,6 @@
 import { test, expect } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
+import { uiStringsFor } from './locales'
 import { saveSetting } from './register'
 
 function gate() {
@@ -108,7 +109,7 @@ test('three conflicts reconcile the actual value; exceptions never retry blindly
   expect(attempts).toBe(5)
 })
 
-import { createSettingsSession, enqueueSetting, uiStringsFor } from './register'
+import { createSettingsSession, enqueueSetting } from './register'
 const ui = uiStringsFor(undefined, 'en')
 
 for (const clicks of [2, 3]) {
@@ -388,3 +389,20 @@ for (const mode of ['deny', 'throw', 'closed']) {
     expect(h.disk.sound).toBe(false)
   })
 }
+
+test('one session can save while another session is waiting for storage', async () => {
+  const a = client(), b = client(), hold = holdWrite(a)
+  const first = createSettingsSession(), second = createSettingsSession()
+  const saving = enqueueSetting(a.$, first, { key: 'disabled', id: 'a' }, ui)
+  await hold.entered
+  try {
+    expect(second.pending.length).toBe(0)
+    await enqueueSetting(b.$, second, { key: 'disabled', id: 'b' }, ui)
+    expect(b.writes).toEqual(['disabled'])
+    expect(b.atoms.disabled).toEqual({ b: true })
+  } finally {
+    hold.resume()
+    await saving
+  }
+  expect(a.disk.disabled).toEqual({ a: true })
+})

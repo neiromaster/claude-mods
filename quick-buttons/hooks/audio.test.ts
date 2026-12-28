@@ -1,5 +1,6 @@
 import { test, expect } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
+import { uiStringsFor } from './locales'
 import { audioRoute, playEngine } from './register'
 
 const clip = { id: 'chime', file: 'assets/chime.wav' }
@@ -236,7 +237,7 @@ test('dispatch chooses one backend for the current surfaces', async () => {
   expect(none.audio).toEqual([])
 })
 
-import { register, uiStringsFor } from './register'
+import { register } from './register'
 
 type Turn = ($: EngineInterface, event: { durationMs: number; isAborted?: boolean; agentId?: string },
   next: () => Promise<string>) => Promise<string>
