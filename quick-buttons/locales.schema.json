@@ -74,7 +74,7 @@
       "patternProperties": {
         "^sound[A-Z0-9_ .-][a-zA-Z0-9_ .-]*$": {
           "type": "string",
-          "description": "Picker label for a completion sound: the file's base name (e.g. chime.wav -> soundChime)."
+          "description": "Picker label for a completion sound: the file's base name (e.g. attention.wav -> soundAttention)."
         }
       }
     }

@@ -269,41 +269,52 @@ test('chooseSound: an empty or filtered listing has no playable choice', async (
   expect(chooseSound(filtered, 'stop')).toBeUndefined()
 })
 
-test('chooseSound: prefer the saved id, then chime, then the first available sound', () => {
+test('chooseSound: prefer the saved id, then attention, then the first available sound', () => {
   const bell = { id: 'bell', file: 'assets/bell.wav' }
-  const chime = { id: 'chime', file: 'assets/chime.wav' }
+  const attention = { id: 'attention', file: 'assets/attention.wav' }
   const stop = { id: 'stop', file: 'assets/stop.mp3' }
-  expect(chooseSound([bell, chime, stop], 'stop')).toEqual(stop)
-  expect(chooseSound([bell, chime, stop], 'missing')).toEqual(chime)
+  expect(chooseSound([bell, attention, stop], 'stop')).toEqual(stop)
+  expect(chooseSound([bell, attention, stop], 'missing')).toEqual(attention)
   expect(chooseSound([bell], 'missing')).toEqual(bell)
 })
 
-test('listSoundChoices: audio files become choices, default chime first', async () => {
+test('retired sound IDs fall back to Attention without replacing a valid choice', async () => {
+  const choices = await listSoundChoices(fakeEngine(['rising.mp3', 'doorbell.mp3', 'attention.wav',
+    'piano.wav', 'vibraphone.wav', 'celesta.wav']))
+  expect(choices.length).toBe(6)
+  for (const id of ['chime', 'notification', 'stop']) {
+    expect(chooseSound(choices, id)?.file).toBe('assets/attention.wav')
+  }
+  expect(chooseSound(choices, 'celesta')?.file).toBe('assets/celesta.wav')
+  expect(soundLabel('attention', uiStringsFor(undefined, 'ru'))).toBe('Сигнал внимания')
+})
+
+test('listSoundChoices: audio files become choices, default attention first', async () => {
   const choices = await listSoundChoices(
-    fakeEngine(['chime.wav', 'stop.mp3', 'ding-dong.mp3', 'readme.txt', 'cover.png']),
+    fakeEngine(['attention.wav', 'stop.mp3', 'alert.mp3', 'readme.txt', 'cover.png']),
   )
   expect(choices).toEqual([
-    { id: 'chime', file: 'assets/chime.wav' },
-    { id: 'ding-dong', file: 'assets/ding-dong.mp3' },
+    { id: 'attention', file: 'assets/attention.wav' },
+    { id: 'alert', file: 'assets/alert.mp3' },
     { id: 'stop', file: 'assets/stop.mp3' },
   ])
 })
 
 test('listSoundChoices: uppercase extensions and entry objects are handled', async () => {
   const choices = await listSoundChoices(
-    fakeEngine([{ name: 'Chime.WAV' }, { name: 'Bell.OGG' }]),
+    fakeEngine([{ name: 'Attention.WAV' }, { name: 'Bell.OGG' }]),
   )
   expect(choices).toEqual([
-    { id: 'chime', file: 'assets/Chime.WAV' },
+    { id: 'attention', file: 'assets/Attention.WAV' },
     { id: 'bell', file: 'assets/Bell.OGG' },
   ])
 })
 
-test('listSoundChoices: no listing at all falls back to the shipped chime', async () => {
+test('listSoundChoices: no listing at all falls back to the shipped attention signal', async () => {
   const choices = await listSoundChoices(
     fakeEngine(Promise.reject(new Error('no dir'))),
   )
-  expect(choices).toEqual([{ id: 'chime', file: 'assets/chime.wav' }])
+  expect(choices).toEqual([{ id: 'attention', file: 'assets/attention.wav' }])
 })
 
 test('listSoundChoices: hostile filenames are skipped, never reaching players', async () => {

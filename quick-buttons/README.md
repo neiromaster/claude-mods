@@ -4,7 +4,7 @@ A Claude Code mod that draws quick prompt buttons in the band directly above
 the prompt input. A text button submits its approved text as the user's own words
 (`$.prompt.submit` with `asUser: true`); if a turn is running, the message is
 queued and sent once the session is idle. A ⚙ button opens a settings pane,
-and a completion chime plays when a turn finishes.
+and an optional sound signals the end of longer turns.
 
 ## Install
 
@@ -19,6 +19,22 @@ Answer `y` to add the marketplace, then pick the user scope. Or from a shell:
 ```
 claude plugin install quick-buttons --marketplace neiromaster/claude-mods
 ```
+
+## Update
+
+Read the [2.0.0 migration notes](CHANGELOG.md) first, especially if your project
+uses slash commands. For a user-scope installation from the Git marketplace:
+
+```sh
+claude plugin marketplace update claude-mods
+claude plugin update quick-buttons@claude-mods --scope user
+claude plugin list
+```
+
+Use the same scope as the installation (`project` or `local` if applicable).
+Check that `quick-buttons@claude-mods` shows version `2.0.0` and restart Claude
+Code. Updating the marketplace alone refreshes the catalog, not the installed
+code. You don't need to delete the cache or copy settings by hand.
 
 ## Usage
 
@@ -38,10 +54,14 @@ The visible catalog is merged from three `buttons` arrays, in order:
 3. **Project** — `.claude/quick-buttons.json` in the project root (buttons for
    this project only, shareable with the repo).
 
-Later layers override entries with the same `id` (in place, order preserved)
-and append new ids. Missing files are skipped; if no layer provides anything,
-no buttons are drawn at all. `buttons.schema.json` gives editors validation
-and autocomplete — point `$schema` at it from any of the files.
+Later layers override fields by `id`. Translations merge by language.
+The highest non-empty layer sets the order. Remaining IDs follow in the
+order they first appeared, starting with shipped defaults. Missing files
+and empty arrays do not clear lower layers. Even with no catalog entries,
+the built-in ⚙ and bell normally remain. If ⚙ is hidden by `show_settings`
+or a visibility setting and no other buttons are visible, the band is hidden.
+You can still use `/buttons-config`. For editor validation and autocomplete,
+point `$schema` at [buttons.schema.json](buttons.schema.json).
 
 ### Project button permissions
 
@@ -81,6 +101,11 @@ optional space-separated arguments. A `project:` prefix or a directory of
 Markdown files no longer qualifies. A failed check blocks the action instead
 of sending the fallback text. These rules also apply to inherited commands
 whose buttons the project changes.
+
+For example, change `"command": "project:review"` to `"command": "review"`
+only after checking the registry and local definition (for example,
+`.claude/commands/review.md`). Renaming a command reference does not create
+that file or resolve a conflict with a personal command.
 
 ### Managing approvals
 
@@ -132,12 +157,15 @@ your global/project file:
 { "buttons": [{ "id": "quick-buttons-compact" }, { "id": "quick-buttons-yes" }] }
 ```
 
+With the shipped defaults and no other overrides, this gives **compact → yes →
+continue → commit** before the built-in controls.
+
 If no layer provides a title for the id, the id itself is used as the label.
 Shipped ids are prefixed `quick-buttons-` (`quick-buttons-yes`,
 `quick-buttons-continue`, `quick-buttons-commit`, `quick-buttons-compact`)
 to keep your own ids conflict-free.
 
-Example — a project file adding a code-review button:
+Example — a project file for an eligible local `review` command:
 
 ```json
 {
@@ -156,10 +184,9 @@ Common operations:
 
 - **Add** — append an entry to the topmost layer you use (global for buttons
   in every project, project for this one);
-- **Remove** — delete its entry from the layer that defines it (the shipped
-  `buttons.json` for the defaults). To hide a button without deleting it,
-  toggle it off in the settings pane — the flag lives in `$.store` and
-  survives plugin updates;
+- **Remove** — delete your global or project entry. A lower-layer definition
+  with the same ID may reappear. To hide a shipped button, use its visibility
+  toggle in settings. Do not edit the installed copy;
 - **Reorder** — arrange the entries in your topmost layer in the desired
   order; it defines the band order;
 - **Apply** — run `/reload-plugins` or restart the session to apply all catalog
@@ -182,8 +209,8 @@ files — not the plugin:
 - To **reorder shipped buttons**, list them in the topmost layer as id-only
   entries: `{ "id": "quick-buttons-compact" }` — definitions come from the
   lower layer automatically.
-- To **hide a shipped button**, make it id-only too and rely on the settings
-  pane toggle (`$.store`) — a hidden flag survives plugin updates.
+- To **hide a shipped button**, direct the user to its switch in settings.
+  An ID-only entry changes the order, not visibility.
 - Tell the user to run `/reload-plugins` (or restart the session) after you
   edit any catalog file.
 
@@ -194,7 +221,8 @@ The ⚙ button (or the `/buttons-config` command) opens a settings pane:
 - 🌐 language — every pane string is localized;
 - 🔘 buttons — per-button visibility toggles (stored in `$.store`, survive
   plugin updates);
-- 🔊 sound — completion chime on/off.
+- 🔊 sound — turn notifications on/off and choose a sound;
+- approvals — review the count and reset saved approvals.
 
 Visibility and sound changes appear immediately and save in click order. If a
 save fails, the plugin warns you and keeps later changes. Changing language
@@ -204,74 +232,40 @@ cancelling those saves. A forced reload or exit can interrupt pending writes.
 Visibility is shared by button ID across projects. Two sessions can change
 different buttons without undoing each other's changes. For the same setting,
 the last successful write wins. Reopen settings to pick up changes from another
-session; open windows don't synchronize continuously.
+session; open windows don't synchronize continuously. If a refresh fails
+after a save, reopen settings to verify what was stored.
 
-## Locales (locales.json)
+## Locales (for contributors)
 
-Pane strings live in `locales.json` — per language, overridable without
-touching code (`locales.schema.json` gives editors validation). Built-in
-`ru`/`en` strings are the fallback; a locale overrides any field per language,
-and **adding a key adds a language to the picker** in the settings pane.
+Choose Russian, English, Spanish or French in settings. To add a language,
+edit the source files, not the installed plugin cache:
 
-```json
-{
-  "$schema": "./locales.schema.json",
-  "ru": { "label": "Русский" },
-  "en": { "label": "English" },
-  "es": {
-    "label": "Español",
-    "on": "activado",
-    "off": "desactivado",
-    "language": "idioma",
-    "close": "cerrar",
-    "settings": "ajustes",
-    "hint": "Esc — cerrar · Tab/clic — alternar",
-    "buttons": "botones",
-    "sound": "sonido"
-  },
-  "fr": {
-    "label": "Français",
-    "on": "activé",
-    "off": "désactivé",
-    "language": "langue",
-    "close": "fermer",
-    "settings": "réglages",
-    "hint": "Échap — fermer · Tab/clic — basculer",
-    "buttons": "boutons",
-    "sound": "son"
-  }
-}
-```
-
-Shipped languages: **ru**, **en**, **es**, **fr** — the picker lists every
-language that has an entry here or in the built-in fallback.
-
-Fields: `label` (picker name), `on`/`off` (toggle state words), `language`,
-`close`, `settings`, `buttons` (section/labels), `hint` (bottom line).
-
-**Adding a language — three places:**
-
-1. `locales.json` — the strings block (this also adds the language to the
-   pane's picker);
-2. `plugin.json` → `userConfig.language.options` — so `/config` accepts it;
-3. `buttons.json` — optional `titles`/`texts` keys for translated buttons.
+1. Add the language to [locales.json](locales.json). This adds it to the
+   picker. Use [locales.schema.json](locales.schema.json) for the full list
+   of fields, including approval messages and sound names. Missing strings
+   fall back to the built-in language pack (Russian for unknown languages).
+2. Add the language code to `userConfig.language.options` in
+   `.claude-plugin/plugin.json` so `/config` accepts it.
+3. Optionally add `titles` and `texts` translations in `buttons.json`.
 
 ## Completion sound
 
-When a main-loop turn finishes (5s or longer, not interrupted, no subagents),
-the selected completion sound plays. The 🔔/🔕 button in the band or the 🔊
-row in the settings pane toggles sound on/off (persisted in `$.store`); the
-🔊 picker in the settings pane chooses *which* sound plays — selecting an
-entry previews it after saving, even if turn sounds are off. If playback
-reports an error, the picker warns you and keeps your choice. Automatic
-notifications fail silently.
+The bell and the settings switch control notifications for main-session
+turns lasting at least five seconds. Aborted turns and subagent completions
+don't ring. Selecting a sound previews it after a verified save, even when
+notifications are off. A newer choice supersedes an older preview. Playback
+errors in the picker leave the saved choice intact; automatic failures are silent.
 
-**Sounds are auto-discovered:** every `.wav`, `.mp3`, `.ogg`, `.flac` or
-`.aiff` file in the plugin's `assets/` folder becomes a picker entry, labeled
-by its base name (`chime.wav` → *Chime*). A language may override the label
-with a `sound<Name>` key in `locales.json` (`chime` → `"soundChime"`).
-The choice is stored by sound id, so removing a file simply falls back to
-the shipped `chime.wav`.
+**Attention signal** (`attention.wav`) is the default, not a startup sound.
+You can also choose Celesta, Doorbell, Grand piano, Rising chime or Vibraphone.
+All six [CC0 recordings](assets/CREDITS.md) come with the plugin. No separate
+download or license acceptance is required. If a saved sound is missing, the
+plugin uses Attention signal, then the first available sound. If the list is
+empty, nothing plays. Your sound on/off setting is unchanged.
+
+For contributors: the picker discovers `.wav`, `.mp3`, `.ogg`, `.flac` and
+`.aiff` files in `assets/`. Use simple filenames and translate their labels
+in `locales.json` (`attention.wav` → `soundAttention`).
 
 Each notification uses one playback route:
 
@@ -294,7 +288,11 @@ all process calls for one notification. Long clips may be cut short.
 
 ## Setup
 
-Options: `language` and `show_settings` (both in `/config`). Everything else
-works out of the box. Requires Claude Code 2.1.287+ (mods). Draw on the
-`terminal` and `desktop` surfaces; nothing draws under `claude -p`, the Agent
-SDK, or cloud sessions — that is platform behavior, not a bug.
+The `/config` options are `language` and `show_settings`. Quick Buttons was
+tested with Claude Code 2.1.358. The button bar needs an interactive surface;
+`claude -p` does not display it.
+
+## License
+
+Quick Buttons code and documentation are licensed under the [MIT License](LICENSE).
+The six bundled audio recordings are covered separately by [CC0 1.0](assets/CREDITS.md).

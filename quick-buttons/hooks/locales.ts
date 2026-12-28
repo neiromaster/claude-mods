@@ -72,9 +72,12 @@ const BUILTIN_UI: Record<string, UiStrings> = {
     buttons: 'кнопки',
     label: 'Русский',
     sound: 'звук',
-    soundChime: 'звон',
-    soundNotification: 'уведомление',
-    soundStop: 'стоп',
+    soundAttention: 'Сигнал внимания',
+    soundCelesta: 'Челеста',
+    soundDoorbell: 'Дверной звонок',
+    soundPiano: 'Рояль',
+    soundRising: 'Восходящий звон',
+    soundVibraphone: 'Вибрафон',
   },
   en: {
     permissionTitle: 'Project button',
@@ -109,6 +112,12 @@ const BUILTIN_UI: Record<string, UiStrings> = {
     buttons: 'buttons',
     label: 'English',
     sound: 'sound',
+    soundAttention: 'Attention signal',
+    soundCelesta: 'Celesta',
+    soundDoorbell: 'Doorbell',
+    soundPiano: 'Grand piano',
+    soundRising: 'Rising chime',
+    soundVibraphone: 'Vibraphone',
   },
 }
 

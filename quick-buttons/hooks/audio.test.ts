@@ -251,7 +251,7 @@ function turnHandler() {
 
 test('turn delegates exactly once even on audio and state errors', async () => {
   const turn = turnHandler()
-  for (const mode of ['short', 'muted', 'agent', 'aborted', 'empty', 'missing', 'list error', 'state error', 'player error', 'normal', 'next error']) {
+  for (const mode of ['short', 'muted', 'agent', 'aborted', 'empty', 'fresh', 'missing', 'list error', 'state error', 'player error', 'normal', 'next error']) {
     const h = host('macos')
     let nextCalls = 0, spawns = 0, notices = 0, lists = 0
     Object.assign(h.$, {
@@ -259,13 +259,13 @@ test('turn delegates exactly once even on audio and state errors', async () => {
       ui: { toast: () => { notices++ } },
       state: { get: async ({ key }: { key: string }) => {
         if (mode === 'state error') throw Error('private')
-        return { version: 1, value: key === 'sound' ? mode !== 'muted' : 'bell' }
+        return { version: 1, value: key === 'sound' ? mode !== 'muted' : mode === 'fresh' ? undefined : 'bell' }
       } },
       fs: { list: async () => {
         lists++
         if (mode === 'list error') throw Error('private')
         if (mode === 'empty') return []
-        return mode === 'missing' ? ['chime.wav'] : ['bell.mp3', 'chime.wav']
+        return mode === 'missing' ? ['attention.wav'] : ['bell.mp3', 'attention.wav']
       } },
     })
     if (mode === 'player error') h.player.play = async ({ asset }) => { h.audio.push(asset); throw Error('private') }
@@ -280,7 +280,7 @@ test('turn delegates exactly once even on audio and state errors', async () => {
     const filtered = ['short', 'muted', 'agent', 'aborted', 'state error'].includes(mode)
     expect(lists).toBe(filtered ? 0 : 1)
     expect(h.audio).toEqual(filtered || mode === 'empty' ? [] :
-      [mode === 'missing' || mode === 'list error' ? 'assets/chime.wav' : 'assets/bell.mp3'])
+      [mode === 'fresh' || mode === 'missing' || mode === 'list error' ? 'assets/attention.wav' : 'assets/bell.mp3'])
     expect([spawns, notices]).toEqual([0, 0])
   }
 })
