@@ -513,6 +513,11 @@ export interface UiStrings {
   resetProject: string
   resetAll: string
   confirmReset: string
+  saveFailed: string
+  saveUnknown: string
+  displayFailed: string
+  settingsBusy: string
+  languageFailed: string
   resetFailed: string
   sound: string
   [key: `sound${string}`]: string | undefined
@@ -537,6 +542,11 @@ const BUILTIN_UI: Record<string, UiStrings> = {
     resetProject: 'Сбросить для проекта',
     resetAll: 'Сбросить все разрешения',
     confirmReset: 'Подтвердить сброс для всех проектов',
+    saveFailed: 'Не удалось сохранить настройку. Повторите попытку.',
+    saveUnknown: 'Не удалось проверить сохранение настройки.',
+    displayFailed: 'Не удалось обновить интерфейс. Откройте настройки заново.',
+    settingsBusy: 'Меняется язык. Повторите позже.',
+    languageFailed: 'Не удалось изменить язык.',
     resetFailed: 'Не удалось сбросить. Повторите.',
     on: 'вкл',
     off: 'выкл',
@@ -567,6 +577,11 @@ const BUILTIN_UI: Record<string, UiStrings> = {
     resetProject: 'Reset this project',
     resetAll: 'Reset all approvals',
     confirmReset: 'Confirm reset for all projects',
+    saveFailed: 'Could not save setting. Try again.',
+    saveUnknown: 'Could not verify the saved setting.',
+    displayFailed: 'Could not refresh the display. Reopen settings.',
+    settingsBusy: 'Changing language. Try again shortly.',
+    languageFailed: 'Could not change language.',
     resetFailed: 'Reset failed. Retry.',
     on: 'on',
     off: 'off',
@@ -616,36 +631,137 @@ async function loadLocales($: EngineInterface): Promise<Record<string, Partial<U
 const disabledAtom = atom({ plugin: 'quick-buttons', key: 'disabled' } as const, {})
 const soundAtom = atom({ plugin: 'quick-buttons', key: 'sound' } as const, true)
 
-// $.store persists across sessions and plugin updates (a JSON file outside
-// the plugin folder); state is the live subscribed copy for renders.
-async function seedStateFromStore($: EngineInterface): Promise<void> {
+type Settings = { disabled: Record<string, boolean>; sound: boolean; soundChoice: string }
+type Intent = { key: 'disabled'; id: string; value: boolean }
+  | { key: 'sound'; value: boolean } | { key: 'soundChoice'; value: string }
+type SaveResult = { status: 'saved' | 'failed' | 'unknown'; snapshot?: Partial<Settings> }
+
+function isMap(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+// The display only understands booleans. Writes merge into the raw map instead,
+// including IDs that aren't in this project's catalog.
+function decodeSetting(key: keyof Settings, value: unknown): Partial<Settings> {
+  if (key === 'sound') return { sound: typeof value === 'boolean' ? value : true }
+  if (key === 'soundChoice') return { soundChoice: typeof value === 'string' && value ? value : DEFAULT_SOUND_ID }
+  const entries = Object.entries(isMap(value) ? value : {})
+  return { disabled: Object.fromEntries(entries.filter((pair): pair is [string, boolean] => typeof pair[1] === 'boolean')) }
+}
+
+export async function saveSetting($: EngineInterface, intent: Intent): Promise<SaveResult> {
+  const { key } = intent
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const { value, version } = await $.store.get(key, { isVersioned: true })
+      if (key === 'disabled' && value !== undefined && !isMap(value)) return { status: 'failed' }
+      const next = intent.key === 'disabled'
+        ? { ...(isMap(value) ? value : {}), [intent.id]: intent.value }
+        : intent.value
+      const result = await $.store.set(key, next, { ifVersion: version })
+      if (result.isSet) return { status: 'saved', snapshot: decodeSetting(key, next) }
+    } catch { break }
+  }
+  // A rejected write may already have reached disk. Verify, don't replay it.
   try {
-    const stored = await $.store.get('disabled')
-    if (typeof stored === 'object' && stored !== null && !Array.isArray(stored)) {
-      const map: Record<string, boolean> = {}
-      for (const [k, b] of Object.entries(stored as Record<string, unknown>)) {
-        if (typeof b === 'boolean') map[k] = b
-      }
-      await update($, disabledAtom, () => map)
+    const { value } = await $.store.get(key, { isVersioned: true })
+    const matches = intent.key === 'disabled'
+      ? isMap(value) && Object.hasOwn(value, intent.id) && value[intent.id] === intent.value
+      : value === intent.value
+    return { status: matches ? 'saved' : 'failed', snapshot: decodeSetting(key, value) }
+  } catch { return { status: 'unknown' } }
+}
+
+type SettingAction = { key: 'disabled'; id: string } | { key: 'sound' } | { key: 'soundChoice'; value: string }
+interface SettingsSession {
+  revisions: Record<keyof Settings, number>
+  confirmed: Settings
+  view: Settings
+  pending: Intent[]
+  writes: Promise<void>
+  rendered: Promise<void>
+  latestChoice?: Intent
+  paneGeneration: number
+  changingLanguage: boolean
+}
+
+export function createSettingsSession(): SettingsSession {
+  const initial = { disabled: {}, sound: true, soundChoice: DEFAULT_SOUND_ID }
+  return { revisions: { disabled: 0, sound: 0, soundChoice: 0 }, confirmed: initial, view: initial, pending: [], writes: Promise.resolve(),
+    rendered: Promise.resolve(), paneGeneration: 0, changingLanguage: false }
+}
+
+function notify($: EngineInterface, message: string) {
+  try { $.ui.toast(message) } catch { /* Notification failure must not stop persistence. */ }
+}
+
+// Project outstanding targets over the latest confirmed snapshot. Disk and
+// rendering have distinct queues: a slow write must not stall the next click.
+function publishSettings($: EngineInterface, s: SettingsSession, key: keyof Settings, ui: UiStrings) {
+  const view = { ...s.confirmed, disabled: { ...s.confirmed.disabled } }
+  for (const change of s.pending) {
+    if (change.key === 'disabled') Object.defineProperty(view.disabled, change.id,
+      { value: change.value, enumerable: true, configurable: true })
+    else if (change.key === 'sound') view.sound = change.value
+    else view.soundChoice = change.value
+  }
+  s.view = view
+  s.rendered = s.rendered.then(async () => {
+    if (key === 'disabled') await $.state.set({ plugin: 'quick-buttons', key: 'disabled' }, s.view.disabled)
+    else if (key === 'sound') await $.state.set({ plugin: 'quick-buttons', key: 'sound' }, s.view.sound)
+    else await $.state.set({ plugin: 'quick-buttons', key: 'soundChoice' }, s.view.soundChoice)
+  }).catch(() => notify($, ui.displayFailed))
+  return s.rendered
+}
+
+export async function enqueueSetting($: EngineInterface, s: SettingsSession, action: SettingAction, ui: UiStrings, previewChoice?: SoundChoice) {
+  if (s.changingLanguage) return notify($, ui.settingsBusy)
+  const intent: Intent = action.key === 'disabled'
+    ? { ...action, value: s.view.disabled[action.id] !== true }
+    : action.key === 'sound' ? { ...action, value: !s.view.sound } : action
+  if (intent.key === 'soundChoice') s.latestChoice = intent
+  s.pending.push(intent)
+  publishSettings($, s, intent.key, ui)
+  let saved = false
+  s.writes = s.writes.then(async () => {
+    const key = intent.key
+    const revision = s.revisions[key]
+    const result = await saveSetting($, intent)
+    saved = result.status === 'saved'
+    // Store versions are opaque. A refresh during the write may already
+    // have seen another window's later change, so reconcile before publishing.
+    if (revision !== s.revisions[key]) {
+      await refreshKey($, s, key, result.snapshot)
+    } else {
+      s.revisions[key]++
+      s.confirmed = { ...s.confirmed, ...result.snapshot }
     }
-    const storedSound = await $.store.get('sound')
-    if (typeof storedSound === 'boolean') {
-      await update($, soundAtom, () => storedSound)
-    }
-  } catch {
-    // store unavailable -> start with an empty state
+    s.pending.shift()
+    if (result.status !== 'saved') notify($, result.status === 'failed' ? ui.saveFailed : ui.saveUnknown)
+    await publishSettings($, s, intent.key, ui)
+  })
+  await s.writes
+  if (saved && previewChoice && s.latestChoice === intent) {
+    await playCompletionSound($, previewChoice).catch(() => {})
   }
 }
 
-async function setDisabled($: EngineInterface, id: string, disabled: boolean): Promise<void> {
-  const next = { ...((await read($, disabledAtom)) ?? {}), [id]: disabled }
-  await update($, disabledAtom, () => next)
-  await $.store.set('disabled', next)
+async function refreshKey($: EngineInterface, s: SettingsSession, key: keyof Settings, fallback?: Partial<Settings>) {
+  const revision = ++s.revisions[key]
+  let snapshot = fallback
+  try {
+    snapshot = decodeSetting(key, await $.store.get(key))
+  } catch { /* Keep the last confirmed value if this key is unavailable. */ }
+  if (revision !== s.revisions[key]) return false
+  if (snapshot) s.confirmed = { ...s.confirmed, ...snapshot }
+  return true
 }
 
-async function setSound($: EngineInterface, on: boolean): Promise<void> {
-  await update($, soundAtom, () => on)
-  await $.store.set('sound', on)
+export async function refreshSettings($: EngineInterface, s: SettingsSession, ui: UiStrings) {
+  const keys = ['disabled', 'sound', 'soundChoice'] as const
+  await Promise.all(keys.map(async key => {
+    if (await refreshKey($, s, key)) await publishSettings($, s, key, ui)
+  }))
 }
 
 // ---- Completion sounds (auto-discovered in assets/) ----
@@ -708,33 +824,20 @@ const soundChoiceAtom = atom(
   DEFAULT_SOUND_ID,
 )
 
-async function seedSoundChoiceFromStore($: EngineInterface): Promise<void> {
-  try {
-    const stored = await $.store.get('soundChoice')
-    if (typeof stored === 'string' && stored !== '') {
-      await update($, soundChoiceAtom, () => stored)
-    }
-  } catch {
-    // store unavailable -> start with the default sound
-  }
-}
-
-async function setSoundChoice($: EngineInterface, id: string): Promise<void> {
-  await update($, soundChoiceAtom, () => id)
-  await $.store.set('soundChoice', id)
-}
-
 export function chooseSound(choices: SoundChoice[], want: string): SoundChoice | undefined {
   return choices.find(c => c.id === want) ?? choices.find(c => c.id === DEFAULT_SOUND_ID) ?? choices[0]
 }
 
 // ---- Top-level helpers ($ is traced only through these) ----
 
-async function openSettings($: EngineInterface, ui: UiStrings, state: PermissionSession, cwd: string | undefined, lang: string): Promise<void> {
+async function openSettings($: EngineInterface, ui: UiStrings, settings: SettingsSession, state: PermissionSession, cwd: string | undefined, lang: string): Promise<void> {
+  const generation = ++settings.paneGeneration
   cancel(state)
+  await refreshSettings($, settings, ui)
   const snapshot = await readSnapshot($, cwd)
   await observe($, state, snapshot, ui)
   await refreshCount($, state, snapshot, lang)
+  if (generation !== settings.paneGeneration) return
   const opened = await $.ui.open({
     id: PANE,
     title: `quick-buttons · ${ui.settings}`,
@@ -746,10 +849,22 @@ async function openSettings($: EngineInterface, ui: UiStrings, state: Permission
   }
 }
 
-async function setConfig($: EngineInterface, rowKey: string, value: string | boolean): Promise<void> {
-  // A userConfig change reloads the module, which re-renders every site;
-  // no explicit invalidation needed.
-  await $.config.set({ key: rowKey, value })
+// A language write can reload the mod. Finish accepted saves before calling
+// the config writer and don't retitle a pane that was closed in the meantime.
+export async function changeLanguage($: EngineInterface, s: SettingsSession, value: string, ui: UiStrings) {
+  if (s.changingLanguage) { notify($, ui.settingsBusy); return }
+  s.changingLanguage = true
+  const generation = s.paneGeneration
+  try {
+    await s.writes
+    const result = await $.config.set({ key: 'quick-buttons.language', value })
+    if (result.deny !== undefined || typeof result.value !== 'string') {
+      notify($, ui.languageFailed)
+      return
+    }
+    if (generation === s.paneGeneration) return result.value
+  } catch { notify($, ui.languageFailed) }
+  finally { s.changingLanguage = false }
 }
 
 // $.audio.play has no player on Windows terminals (it resolves as "skipped"),
@@ -1029,6 +1144,7 @@ export async function resetPermissions($: EngineInterface, state: PermissionSess
 
 export const register: Register = (on, options) => {
   const permissions = permissionSession()
+  const settings = createSettingsSession()
   let projectCwd: string | undefined
   const opts = (options ?? {}) as Record<string, unknown>
   const lang = typeof opts.language === 'string' ? opts.language : 'en'
@@ -1068,15 +1184,14 @@ export const register: Register = (on, options) => {
       name: 'buttons-config',
       description: 'Open the quick-buttons settings pane',
     })
-    await seedStateFromStore($)
-    await seedSoundChoiceFromStore($)
+    await refreshSettings($, settings, uiStringsFor(await loadLocales($), lang))
     await updatePermissions($, { kind: 'sweep' })
     return next(e)
   })
 
   on('command.run', { command: 'buttons-config' }, async $ => {
     const locales = await loadLocales($)
-    await openSettings($, uiStringsFor(locales, lang), permissions, projectCwd, lang)
+    await openSettings($, uiStringsFor(locales, lang), settings, permissions, projectCwd, lang)
     return { text: 'quick-buttons: settings pane opened.' }
   })
 
@@ -1113,17 +1228,13 @@ export const register: Register = (on, options) => {
           <Button
             key="sound"
             label={soundOn ? '🔔' : '🔕'}
-            onPress={() => {
-              void setSound($, !soundOn)
-            }}
+            onPress={() => enqueueSetting($, settings, { key: 'sound' }, ui)}
           />
           {right.map(b => (
             <Button
               key={b.id}
               label={b.label}
-              onPress={() => {
-                void openSettings($, ui, permissions, projectCwd, lang)
-              }}
+              onPress={() => openSettings($, ui, settings, permissions, projectCwd, lang).catch(() => notify($, ui.displayFailed))}
             />
           ))}
         </Box>
@@ -1132,6 +1243,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.close', async (_, e, next) => {
+    if (e.id === PANE) settings.paneGeneration++
     if (e.id === APPROVAL || e.id === PANE) cancel(permissions)
     return next(e)
   })
@@ -1171,7 +1283,6 @@ export const register: Register = (on, options) => {
     const rows = await $.config.list()
     const rowFor = (field: string) => rows.find(r => r.key === 'quick-buttons.' + field)
     const rowValue = (field: string): unknown => rowFor(field)?.value
-    const rowKey = (field: string): string => rowFor(field)?.key ?? `quick-buttons.${field}`
 
     const rawLang = rowValue('language')
     const paneLang = typeof rawLang === 'string' ? rawLang : 'en'
@@ -1222,12 +1333,12 @@ export const register: Register = (on, options) => {
             label={ui.language}
             value={paneLang}
             options={langOptions}
-            onSelect={value => {
-              void (async () => {
-                await setConfig($, rowKey('language'), value)
-                // Re-title the open pane for the new language.
-                await openSettings($, uiStringsFor(locales, value), permissions, projectCwd, value)
-              })()
+            onSelect={async value => {
+              const generation = settings.paneGeneration
+              const actual = await changeLanguage($, settings, value, ui)
+              if (actual === undefined || generation !== settings.paneGeneration) return
+              await openSettings($, uiStringsFor(locales, actual), settings, permissions, projectCwd, actual)
+                .catch(() => notify($, ui.displayFailed))
             }}
           />
         </Box>
@@ -1242,9 +1353,7 @@ export const register: Register = (on, options) => {
                 <Button
                   key={`${b.id}-toggle`}
                   plain
-                  onPress={() => {
-                    void setDisabled($, b.id, isOn)
-                  }}
+                  onPress={() => enqueueSetting($, settings, { key: 'disabled', id: b.id }, ui)}
                 >
                   <Text color={isOn ? '#22c55e' : '#6b7280'}>{isOn ? '●' : '○'}</Text>
                   {' '}
@@ -1261,9 +1370,7 @@ export const register: Register = (on, options) => {
           <Button
             key="sound-toggle"
             plain
-            onPress={() => {
-              void setSound($, !soundOn)
-            }}
+            onPress={() => enqueueSetting($, settings, { key: 'sound' }, ui)}
           >
             <Text color={soundOn ? '#22c55e' : '#6b7280'}>{soundOn ? '●' : '○'}</Text>
             {' '}
@@ -1279,15 +1386,8 @@ export const register: Register = (on, options) => {
               label={ui.sound}
               value={chosenSound.id}
               options={soundChoices.map(c => ({ value: c.id, label: soundLabel(c.id, ui) }))}
-              onSelect={id => {
-                void (async () => {
-                  await setSoundChoice($, id)
-                  // Preview immediately, even with the sound toggled off —
-                  // the point of picking is hearing what you get.
-                  const picked = soundChoices.find(c => c.id === id)
-                  if (picked) await playCompletionSound($, picked).catch(() => {})
-                })()
-              }}
+              onSelect={id => enqueueSetting($, settings, { key: 'soundChoice', value: id }, ui,
+                soundChoices.find(c => c.id === id))}
             />
           </Box>
         )}
