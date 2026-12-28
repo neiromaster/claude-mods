@@ -53,12 +53,15 @@ ID-only entry cannot undo an override. The settings button stays built in.
 The confirmation pane shows the project file, ID, label and exact message or
 command. Quotes and escape sequences make control characters visible; they
 are not added to the message. Scroll to read long values. Cancel or close the
-pane to do nothing. If the action changes before confirmation, click again.
+pane before submission to stop the message, even while the approval is
+being saved. Once submission starts, closing the pane cannot recall it.
+If the action changes before confirmation, click again.
 
 - **Send once** submits the displayed text as you. **Send and remember**
   approves only that button. A different path, any change to the project file
   (even whitespace), or a change to the effective label or text requires a
-  new approval. Changing the file invalidates every button in it.
+  new approval. A change seen by the button bar or the open settings pane
+  invalidates every approval in the file, even if you restore the original.
 - **Run once** is the only option for eligible project commands. Claude Code
   2.1.358 reports personal and project commands as `user`. It may choose a
   personal command with the same name. The preview covers the invocation,
@@ -77,8 +80,8 @@ whose buttons the project changes.
 
 Open ⚙ or `/buttons-config` to see the current project count, reset this
 project or reset all projects (with confirmation). The mod stores button IDs,
-SHA-256 fingerprints and timestamps in its own local store, not raw paths or
-prompts. Each approval expires after 90 days without use. A daily sweep at
+SHA-256 fingerprints, timestamps and random save IDs in its own local store,
+not raw paths or prompts. Each approval expires after 90 days without use. A daily sweep at
 session start removes expired entries without scanning project directories.
 The store retains up to 100 recently used projects and 256 KiB of approval
 data, dropping old approvals first.
@@ -87,8 +90,18 @@ An identical file restored at the same path can match an existing approval
 if the mod never saw it disappear. A reset is durable only after a successful
 write. If it fails, automatic approvals are suspended in this session; retry
 the reset, since other sessions or a restart can still see the old record.
-A reset cannot recall a message already sent. If saving fails, the confirmed
-message is sent once without automatic retries.
+
+Cancelling a save removes only that save, not an independent approval from
+another window. Another window may see it briefly before removal. If the
+session exits during removal or the store fails, the approval may remain.
+Reset the project's approvals in settings if you are unsure. Cancellation
+does not restore approvals replaced by a language change or dropped to meet
+storage limits.
+
+If the store cannot save an approval, the explicitly confirmed message can
+still be sent once. A conflicting approval or reset stops submission. If the
+mod cannot tell whether a save succeeded, it warns you and suspends automatic
+approvals in this session until a successful reset. It never retries a message.
 
 ### Button fields
 

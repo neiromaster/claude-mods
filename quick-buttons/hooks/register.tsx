@@ -118,16 +118,18 @@ const PERMISSIONS = 'buttonPermissions.v1'
 const DAY = 86400000
 const LIMIT = 256 * 1024
 export type GrantKey = { pathDigest: string; fileDigest: string; id: string; actionDigest: string }
-type Grant = Pick<GrantKey, 'id' | 'actionDigest'> & { lastUsedAt: number }
+type Grant = Pick<GrantKey, 'id' | 'actionDigest'> & { lastUsedAt: number; owner?: string }
+type Prior = Pick<Grant, 'actionDigest' | 'owner' | 'lastUsedAt'> | null
 type Project = Pick<GrantKey, 'pathDigest' | 'fileDigest'> & { grants: Grant[] }
 type Book = { version: 1; generation: number; lastSweepAt: number; projects: Project[] }
 type Operation =
   | { kind: 'use'; key: GrantKey }
-  | { kind: 'save'; key: GrantKey; generation: number }
+  | { kind: 'save'; key: GrantKey; generation: number; owner: string; prior: Prior }
+  | { kind: 'rollback'; key: GrantKey; owner: string }
   | { kind: 'reset'; pathDigest?: string }
   | { kind: 'observe'; pathDigest: string; fileDigest?: string; changed: boolean }
   | { kind: 'sweep' } | { kind: 'inspect' }
-type Outcome = { kind: 'hit' | 'miss' | 'saved' | 'revoked' | 'stale' | 'unavailable'; generation: number }
+type Outcome = { kind: 'hit' | 'miss' | 'saved' | 'revoked' | 'stale' | 'unavailable' | 'unknown'; generation: number; prior?: Prior }
 
 async function sha(data: string | Uint8Array): Promise<string> {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
@@ -156,6 +158,10 @@ function emptyBook(): Book {
   return { version: 1, generation: 0, lastSweepAt: 0, projects: [] }
 }
 
+function validOwner(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value)
+}
+
 function parseBook(value: unknown): Book {
   if (value === undefined) return emptyBook()
   const book = JSON.parse(JSON.stringify(value)) as Book
@@ -171,7 +177,7 @@ function parseBook(value: unknown): Book {
     const ids = new Set<string>()
     for (const g of p.grants) {
       if (typeof g.id !== 'string' || !g.id || ids.has(g.id) || !digest(g.actionDigest) ||
-          !stamp(g.lastUsedAt)) throw Error('Invalid approval')
+          !stamp(g.lastUsedAt) || (g.owner !== undefined && !validOwner(g.owner))) throw Error('Invalid approval')
       ids.add(g.id)
     }
   }
@@ -218,7 +224,31 @@ function bound(book: Book) {
   book.projects = book.projects.filter(p => p.grants.length)
 }
 
+function priorGrant(book: Book, key: GrantKey): Prior {
+  const project = book.projects.find(p => p.pathDigest === key.pathDigest && p.fileDigest === key.fileDigest)
+  const grant = project?.grants.find(g => g.id === key.id)
+  if (!grant) return null
+  const { actionDigest, lastUsedAt, owner } = grant
+  return { actionDigest, lastUsedAt, owner }
+}
+
+function unchanged(a: Prior, b: Prior): boolean {
+  return a === b || (!!a && !!b && a.actionDigest === b.actionDigest &&
+    a.lastUsedAt === b.lastUsedAt && a.owner === b.owner)
+}
+
 function change(book: Book, op: Operation, now: number): Outcome['kind'] {
+  if (op.kind === 'rollback') {
+    // Never apply file-transition or eviction rules to a compensating write.
+    const { pathDigest, fileDigest, id, actionDigest } = op.key
+    const project = book.projects.find(p => p.pathDigest === pathDigest && p.fileDigest === fileDigest)
+    if (!project || !validOwner(op.owner)) return 'miss'
+    const index = project.grants.findIndex(g => g.id === id && g.actionDigest === actionDigest && g.owner === op.owner)
+    if (index < 0) return 'miss'
+    project.grants.splice(index, 1)
+    if (!project.grants.length) book.projects = book.projects.filter(p => p !== project)
+    return 'revoked'
+  }
   if (op.kind === 'reset') {
     book.projects = book.projects.filter(p => op.pathDigest !== undefined && p.pathDigest !== op.pathDigest)
     book.generation++
@@ -253,24 +283,25 @@ function change(book: Book, op: Operation, now: number): Outcome['kind'] {
     grant.lastUsedAt = now
     return 'hit'
   }
-  if (op.generation !== book.generation) return 'stale'
+  if (op.generation !== book.generation || !unchanged(priorGrant(book, op.key), op.prior)) return 'stale'
   const { pathDigest, fileDigest, actionDigest, id } = op.key
   if (!project) {
     project = { pathDigest, fileDigest, grants: [] }
     book.projects.push(project)
   }
   project.grants = project.grants.filter(g => g.id !== id)
-  project.grants.push({ id, actionDigest, lastUsedAt: now })
+  project.grants.push({ id, actionDigest, lastUsedAt: now, owner: op.owner })
   prune(book, now)
   return 'saved'
 }
 
-export async function updatePermissions($: EngineInterface, op: Operation, now?: number): Promise<Outcome> {
+export async function updatePermissions($: EngineInterface, op: Operation, now?: number,
+  current?: () => boolean): Promise<Outcome> {
   const stale: Outcome = { kind: 'stale', generation: -1 }
   let conflict = false
   const unavailable: Outcome = { kind: 'unavailable', generation: -1 }
   try {
-    now ??= await $.clock.now()
+    now ??= op.kind === 'rollback' ? 0 : await $.clock.now()
     for (let attempt = 0; attempt < 3; attempt++) {
       const { value, version } = await $.store.get(PERMISSIONS, { isVersioned: true })
       let book: Book
@@ -281,11 +312,31 @@ export async function updatePermissions($: EngineInterface, op: Operation, now?:
         book.generation = now
       }
       const kind = change(book, op, now)
-      const outcome = { kind, generation: book.generation }
+      const outcome: Outcome = { kind, generation: book.generation }
+      if (op.kind === 'use' && kind === 'miss') outcome.prior = priorGrant(book, op.key)
       if (kind === 'miss' || kind === 'stale') return outcome
-      bound(book)
+      if (op.kind !== 'rollback') bound(book)
       if ((op.kind === 'save' || (op.kind === 'use' && kind === 'hit')) && !lookup(book, op.key, now)) return unavailable
-      const result = await $.store.set(PERMISSIONS, book, { ifVersion: version })
+      if (op.kind === 'save' && current && !current()) return stale
+      let result
+      try {
+        result = await $.store.set(PERMISSIONS, book, { ifVersion: version })
+      } catch {
+        if (op.kind !== 'save') return unavailable
+        // The write may have committed even if the acknowledgement was lost.
+        // Never replay it. Only the original, unchanged slot permits a one-off.
+        try {
+          const latest = parseBook((await $.store.get(PERMISSIONS, { isVersioned: true })).value)
+          const project = latest.projects.find(p => p.pathDigest === op.key.pathDigest)
+          if (project && project.fileDigest !== op.key.fileDigest) return stale
+          const slot = priorGrant(latest, op.key)
+          if (slot?.owner === op.owner && slot.actionDigest === op.key.actionDigest) {
+            return { kind: 'saved', generation: latest.generation }
+          }
+          if (conflict || latest.generation !== op.generation || !unchanged(slot, op.prior)) return stale
+          return unavailable
+        } catch { return { kind: 'unknown', generation: -1 } }
+      }
       if (result.isSet) return op.kind === 'use' && kind === 'revoked'
         ? { kind: 'miss', generation: book.generation } : outcome
       conflict = true
@@ -725,19 +776,25 @@ export async function checkCommand($: EngineInterface, cwd: string | undefined, 
 const APPROVAL = 'quick-buttons-approval'
 type Pending = {
   token: number; snapshot: CatalogSnapshot; action: Action; lang: string; ui: UiStrings
-  decision?: CommandDecision; generation: number; key?: GrantKey
+  decision?: CommandDecision; generation: number; key?: GrantKey; prior: Prior
 }
 type PermissionSession = {
+  countRevision: number; counted?: { snapshot: CatalogSnapshot; lang: string; signature: string }
+  settled?: Promise<void>; finishObservation?: () => void
   count: number; observed?: Pick<CatalogSnapshot, 'path' | 'bytes' | 'status'>
+  active?: Pending
   observing: number; serial: number; busy: boolean; pending?: Pending; suspended: boolean; confirmReset: boolean
 }
 export function permissionSession(): PermissionSession {
-  return { count: 0, observing: 0, serial: 0, busy: false, suspended: false, confirmReset: false }
+  return { countRevision: 0, count: 0, observing: 0, serial: 0, busy: false, suspended: false, confirmReset: false }
 }
-export function cancel(state: PermissionSession) {
+export function cancel(state: PermissionSession, token?: number) {
+  if (token !== undefined && state.pending?.token !== token && state.active?.token !== token) return false
   state.serial++
+  state.active = undefined
   state.pending = undefined
   state.confirmReset = false
+  return true
 }
 
 export function preview(value: string): string {
@@ -786,7 +843,7 @@ export async function press($: EngineInterface, state: PermissionSession, snapsh
     const result = await updatePermissions($, key ? { kind: 'use', key } : { kind: 'inspect' })
     if (token !== state.serial) return
     if (result.kind === 'hit' && !state.suspended) return await dispatch($, action)
-    state.pending = { token, snapshot, action, lang, ui, decision, generation: result.generation,
+    state.pending = { token, snapshot, action, lang, ui, decision, generation: result.generation, prior: result.prior ?? null,
       key: result.kind === 'unavailable' ? undefined : key }
     const opened = await $.ui.open({ id: APPROVAL, title: ui.permissionTitle, focus: true, closeOnEscape: true })
     if (!opened.isPlaced) {
@@ -800,11 +857,18 @@ export async function press($: EngineInterface, state: PermissionSession, snapsh
   } finally { state.busy = false }
 }
 
+function suspendUnknown($: EngineInterface, state: PermissionSession, ui: UiStrings) {
+  state.suspended = true
+  invalidateCount(state)
+  $.ui.toast(ui.permissionUnknown)
+}
+
 export async function confirm($: EngineInterface, state: PermissionSession, token: number,
   remember: boolean, cwd?: string) {
   const request = state.pending
   if (state.busy || !request || request.token !== token || (remember && !request.key)) return
   state.pending = undefined
+  state.active = request
   state.busy = true
   const { snapshot, action, lang, ui, decision, generation, key } = request
   try {
@@ -818,14 +882,36 @@ export async function confirm($: EngineInterface, state: PermissionSession, toke
     }
     if (remember && key) {
       if (state.suspended) return
-      const result = await updatePermissions($, { kind: 'save', key, generation })
-      if (result.kind === 'stale') { $.ui.toast(ui.changed); return }
-      if (result.kind !== 'saved') $.ui.toast(ui.notSaved)
+      let owner: string | undefined
+      try { owner = crypto.randomUUID() } catch { /* One-off only without a reliable owner. */ }
+      const live = () => token === state.serial && !state.suspended
+      if (validOwner(owner)) {
+        const result = await updatePermissions($, { kind: 'save', key, generation, owner, prior: request.prior }, undefined, live)
+        invalidateCount(state)
+        if (!live()) {
+          if (result.kind === 'saved' || result.kind === 'unknown') {
+            const rollback = await updatePermissions($, { kind: 'rollback', key, owner })
+            invalidateCount(state)
+            if (rollback.kind === 'unavailable') suspendUnknown($, state, ui)
+            // Settings may have opened between commit and acknowledgement.
+            try { await update($, permissionRevision, n => n + 1) } catch { notify($, ui.displayFailed) }
+          }
+          return
+        }
+        if (result.kind === 'unknown') return suspendUnknown($, state, ui)
+        if (result.kind === 'stale' || (result.kind === 'saved' && result.generation !== generation)) {
+          $.ui.toast(ui.changed)
+          return
+        }
+        if (result.kind !== 'saved') $.ui.toast(ui.notSaved)
+      } else $.ui.toast(ui.notSaved)
     }
+    state.active = undefined
     if (state.serial === token) await dispatch($, action, decision)
   } catch {
     $.ui.toast(ui.failed)
   } finally {
+    state.active = undefined
     try { await $.ui.close({ id: APPROVAL }) } catch { $.ui.toast(ui.failed) }
     state.busy = false
   }
@@ -841,31 +927,59 @@ export async function observe($: EngineInterface, state: PermissionSession, snap
   // Invalidate even a confirmation already consumed by its handler. No
   // click can reuse the old approval until all outstanding writes finish.
   if (last) cancel(state)
-  state.observing++
+  invalidateCount(state)
+  if (!state.observing++) state.settled = new Promise<void>(resolve => { state.finishObservation = resolve })
   try {
     const pathDigest = await sha(path)
     const fileDigest = status === 'present' ? await sha(decodeBytes(bytes)) : undefined
     const result = await updatePermissions($, { kind: 'observe', pathDigest, fileDigest, changed: !!last })
     if (result.kind !== 'unavailable') return
   } catch { /* No durable invalidation possible. */ }
-  finally { state.observing-- }
+  finally {
+    if (!--state.observing) {
+      state.finishObservation?.()
+      state.settled = state.finishObservation = undefined
+    }
+  }
   state.suspended = true
   $.ui.toast(ui.resetFailed)
 }
 
-export async function refreshCount($: EngineInterface, state: PermissionSession, snapshot: CatalogSnapshot, lang: string) {
+function invalidateCount(state: PermissionSession) {
+  state.countRevision++
+  state.counted = undefined
   state.count = 0
-  if (state.suspended || snapshot.status !== 'present') return
+}
+
+export async function refreshCount($: EngineInterface, state: PermissionSession, snapshot: CatalogSnapshot,
+  lang: string, reuse = false) {
+  if (reuse && state.counted?.snapshot === snapshot && state.counted.lang === lang) return
+  const actions = Array.from(snapshot.project, id => actionFor(snapshot, id, lang))
+  // File transitions invalidate separately. Global overrides and language may
+  // change the effective action even when the project bytes are unchanged.
+  const signature = JSON.stringify([lang, actions])
+  if (reuse && signature === state.counted?.signature) {
+    state.counted.snapshot = snapshot
+    return
+  }
+  invalidateCount(state)
+  const revision = state.countRevision
+  if (state.settled) await state.settled
+  if (revision !== state.countRevision || state.suspended || snapshot.status !== 'present') return
   try {
     const keys: GrantKey[] = []
-    const pathDigest = await sha(snapshot.path)
-    const fileDigest = await sha(decodeBytes(snapshot.bytes))
-    for (const id of snapshot.project) {
-      const action = actionFor(snapshot, id, lang)
-      if (action?.kind === 'text') keys.push({ id, pathDigest, fileDigest, actionDigest: await actionHash(action) })
+    if (actions.length) {
+      const pathDigest = await sha(snapshot.path)
+      const fileDigest = await sha(decodeBytes(snapshot.bytes))
+      for (const action of actions) {
+        if (action?.kind === 'text') keys.push({ id: action.id, pathDigest, fileDigest, actionDigest: await actionHash(action) })
+      }
     }
-    state.count = await countCurrent($, keys, await $.clock.now())
-  } catch { state.count = 0 }
+    const count = keys.length ? await countCurrent($, keys, await $.clock.now()) : 0
+    if (revision !== state.countRevision) return
+    state.count = count
+    state.counted = { snapshot, lang, signature }
+  } catch { /* Leave zero and retry on the next render. */ }
 }
 
 export async function resetPermissions($: EngineInterface, state: PermissionSession, cwd: string | undefined,
@@ -881,9 +995,10 @@ export async function resetPermissions($: EngineInterface, state: PermissionSess
     const result = await updatePermissions($, { kind: 'reset', pathDigest })
     if (result.kind !== 'revoked') throw Error('Reset failed')
     state.suspended = false
-    state.count = 0
+    invalidateCount(state)
   } catch {
     state.suspended = true
+    invalidateCount(state)
     $.ui.toast(ui.resetFailed)
   } finally { state.busy = false }
 }
@@ -911,7 +1026,9 @@ async function openSettings($: EngineInterface, ui: UiStrings, settings: Setting
   cancel(state)
   await refreshSettings($, settings, ui)
   const snapshot = await readSnapshot($, cwd)
+  if (generation !== settings.paneGeneration) return
   await observe($, state, snapshot, ui)
+  if (generation !== settings.paneGeneration) return
   await refreshCount($, state, snapshot, lang)
   if (generation !== settings.paneGeneration) return
   const opened = await $.ui.open({
@@ -933,7 +1050,10 @@ export const register: Register = (on, options) => {
   let projectCwd: string | undefined
   let cache: RenderCache | undefined
   function generation(root: string) {
-    if (!cache || cache.root !== root || cache.cwd !== projectCwd) cache = createRenderCache(root, projectCwd)
+    if (!cache || cache.root !== root || cache.cwd !== projectCwd) {
+      invalidateCount(permissions)
+      cache = createRenderCache(root, projectCwd)
+    }
     return cache
   }
 
@@ -965,7 +1085,9 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     // The project directory anchors the command trust gate: project-layer
     // buttons may only dispatch commands the project itself defines.
+    settings.paneGeneration++
     cancel(permissions)
+    invalidateCount(permissions)
     projectCwd = typeof e.cwd === 'string' ? e.cwd : undefined
     const initial = cache = createRenderCache($.plugin.root, projectCwd)
     await $.command.register({
@@ -978,7 +1100,9 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: 'buttons-config' }, async $ => {
-    const locales = await renderLocales($, generation($.plugin.root))
+    const active = generation($.plugin.root)
+    const locales = await renderLocales($, active)
+    if (active !== cache) return { text: 'quick-buttons: session changed.' }
     await openSettings($, uiStringsFor(locales, lang), settings, permissions, projectCwd, lang)
     return { text: 'quick-buttons: settings pane opened.' }
   })
@@ -1042,7 +1166,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: APPROVAL }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
-    const request = permissions.pending
+    const request = permissions.pending ?? permissions.active
     if (!request) return <Text>{uiStringsFor(undefined, lang).changed}</Text>
     const { token, action, snapshot, ui, key } = request
     const command = action.kind === 'command'
@@ -1057,13 +1181,12 @@ export const register: Register = (on, options) => {
           <Text>{preview(command ? '/' + action.raw : action.text)}</Text>
         </Box>
         <Button key="cancel" label={ui.cancel} onPress={async () => {
-          if (permissions.pending?.token !== token) return
-          cancel(permissions)
+          if (!cancel(permissions, token)) return
           await $.ui.close({ id: APPROVAL })
         }} />
-        <Button key="once" label={command ? ui.runOnce : ui.sendOnce}
-          onPress={() => confirm($, permissions, token, false, projectCwd)} />
-        {key && <Button key="remember" label={ui.remember}
+        {permissions.pending && <Button key="once" label={command ? ui.runOnce : ui.sendOnce}
+          onPress={() => confirm($, permissions, token, false, projectCwd)} />}
+        {permissions.pending && key && <Button key="remember" label={ui.remember}
           onPress={() => confirm($, permissions, token, true, projectCwd)} />}
       </Box>
     )
@@ -1087,8 +1210,11 @@ export const register: Register = (on, options) => {
     const locales = await renderLocales($, active)
     const ui = uiStringsFor(locales, paneLang)
 
-    // Sound picker: every audio file in assets/ becomes an option; the
-    // chosen id is resolved against what actually exists.
+    if (cache !== active) return next(e)
+    await observe($, permissions, settingsSnapshot, ui)
+    if (cache !== active) return next(e)
+    await refreshCount($, permissions, settingsSnapshot, paneLang, true)
+    // Resolve the chosen sound against the assets that actually exist.
     const soundChoices = await listSoundChoices($)
     const wantSound = (await read($, soundChoiceAtom)) ?? DEFAULT_SOUND_ID
     if (cache !== active) return next(e)
@@ -1194,7 +1320,10 @@ export const register: Register = (on, options) => {
           <Button key={asking ? 'confirm-reset' : 'reset-all'}
             label={asking ? ui.confirmReset : ui.resetAll} onPress={reset(true)} />
         </Box>
-        <Button key="close" variant="primary" label={ui.close} onPress={() => { void $.ui.close({ id: PANE }) }} />
+        <Button key="close" variant="primary" label={ui.close} onPress={async () => {
+          cancel(permissions)
+          await $.ui.close({ id: PANE })
+        }} />
         <Text dimColor>{ui.hint}</Text>
       </Box>
     )

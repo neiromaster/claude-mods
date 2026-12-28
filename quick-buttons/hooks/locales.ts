@@ -18,6 +18,7 @@ export interface UiStrings {
   blocked: string
   failed: string
   notSaved: string
+  permissionUnknown: string
   approvals: string
   resetProject: string
   resetAll: string
@@ -50,6 +51,7 @@ const BUILTIN_UI: Record<string, UiStrings> = {
     blocked: 'Не удалось проверить команду проекта',
     failed: 'Ошибка действия кнопки',
     notSaved: 'Разрешение не сохранено',
+    permissionUnknown: 'Разрешение могло сохраниться. Сбросьте разрешения проекта в настройках',
     approvals: 'Разрешения проекта',
     resetProject: 'Сбросить для проекта',
     resetAll: 'Сбросить все разрешения',
@@ -86,6 +88,7 @@ const BUILTIN_UI: Record<string, UiStrings> = {
     blocked: 'Cannot verify project command',
     failed: 'Button action failed',
     notSaved: 'Permission not saved',
+    permissionUnknown: 'Permission may have been saved. Reset project permissions in settings.',
     approvals: 'Project approvals',
     resetProject: 'Reset this project',
     resetAll: 'Reset all approvals',
