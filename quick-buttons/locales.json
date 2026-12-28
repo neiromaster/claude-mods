@@ -34,6 +34,11 @@
     "resetProject": "Restablecer este proyecto",
     "resetAll": "Borrar todos los permisos",
     "confirmReset": "Confirmar para todos los proyectos",
+    "saveFailed": "No se pudo guardar el ajuste. Inténtalo de nuevo.",
+    "saveUnknown": "No se pudo verificar el ajuste guardado.",
+    "displayFailed": "No se pudo actualizar la pantalla. Abre los ajustes de nuevo.",
+    "settingsBusy": "Cambiando el idioma. Inténtalo más tarde.",
+    "languageFailed": "No se pudo cambiar el idioma.",
     "resetFailed": "Error al restablecer. Reintenta."
   },
   "fr": {
@@ -64,6 +69,11 @@
     "resetProject": "Réinitialiser ce projet",
     "resetAll": "Révoquer toutes les autorisations",
     "confirmReset": "Confirmer pour tous les projets",
+    "saveFailed": "Impossible d’enregistrer le réglage. Réessayez.",
+    "saveUnknown": "Impossible de vérifier le réglage enregistré.",
+    "displayFailed": "Impossible d’actualiser l’affichage. Rouvrez les réglages.",
+    "settingsBusy": "Changement de langue en cours. Réessayez plus tard.",
+    "languageFailed": "Impossible de changer la langue.",
     "resetFailed": "Échec de la réinitialisation. Réessayez."
   }
 }

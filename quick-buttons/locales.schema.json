@@ -58,6 +58,11 @@
         "resetProject": { "type": "string" },
         "resetAll": { "type": "string" },
         "confirmReset": { "type": "string" },
+        "saveFailed": { "type": "string" },
+        "saveUnknown": { "type": "string" },
+        "displayFailed": { "type": "string" },
+        "settingsBusy": { "type": "string" },
+        "languageFailed": { "type": "string" },
         "resetFailed": { "type": "string" },
         "sound": {
           "type": "string",

@@ -176,7 +176,15 @@ The ⚙ button (or the `/buttons-config` command) opens a settings pane:
   plugin updates);
 - 🔊 sound — completion chime on/off.
 
-Changes apply instantly; Esc or the close button dismisses the pane.
+Visibility and sound changes appear immediately and save in click order. If a
+save fails, the plugin warns you and keeps later changes. Changing language
+waits for pending saves. Esc or the close button dismisses the pane without
+cancelling those saves. A forced reload or exit can interrupt pending writes.
+
+Visibility is shared by button ID across projects. Two sessions can change
+different buttons without undoing each other's changes. For the same setting,
+the last successful write wins. Reopen settings to pick up changes from another
+session; open windows don't synchronize continuously.
 
 ## Locales (locales.json)
 
