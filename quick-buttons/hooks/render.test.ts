@@ -227,19 +227,19 @@ for (const missing of [false, true]) test(`warm HUD and pane read only mutable i
   calls.length = 0
   await hud.redraw()
   expect(calls).toEqual([globalPath, project])
-  expect(!!(await hud.find({ type: 'Button', key: 'a' }))).toBe(true)
+  expect(!!(await hud.find({ type: 'Button', key: 'catalog-button:a' }))).toBe(true)
   global = catalog('replacement')
-  await hud.press({ key: 'a' })
+  await hud.press({ key: 'catalog-button:a' })
   expect(sent).toEqual(missing ? ['base'] : [])
   language = 'ru'
   calls.length = 0
   await pane.redraw()
   expect(calls).toEqual([globalPath, project, 'list'])
-  expect(!!(await pane.find({ type: 'Button', key: 'a-toggle' }))).toBe(true)
+  expect(!!(await pane.find({ type: 'Button', key: 'catalog-toggle:a' }))).toBe(true)
   expect(!!(await pane.find({ type: 'Text', text: /КНОПКИ/ }))).toBe(true)
-  await pane.press({ key: 'a-toggle' })
+  await pane.press({ key: 'catalog-toggle:a' })
   await hud.redraw()
-  expect(!!(await hud.find({ type: 'Button', key: 'a' }))).toBe(false)
+  expect(!!(await hud.find({ type: 'Button', key: 'catalog-button:a' }))).toBe(false)
   await pane.unmount()
   await hud.unmount()
 })
@@ -265,6 +265,32 @@ function captured() {
   return { ...h, observed, state, plugin, open: () => open(h.$, {}, next), start: (cwd = '/app') => start(h.$, { cwd }, next),
     render: (settings = false) => (settings ? pane : hud)(h.$, { props: { bodyColumns: 100 } }, next) }
 }
+
+for (const pane of [false, true]) test(`catalog keys never collide with controls (pane: ${pane})`, async () => {
+  const h = captured()
+  await h.start()
+  const ids = ['sound', 'sound-toggle', 'a', 'a-toggle', 'lang', 'close', 'reset-all', 'constructor', 'catalog-button:sound', 'settings']
+  const draw = async () => {
+    h.files.set(project, JSON.stringify({ buttons: ids.map(id => ({ id, title: id, text: 'Send' })) }))
+    const keys: string[] = []
+    JSON.stringify(await h.render(pane), (name, value) => {
+      if (name === 'key' && typeof value === 'string') keys.push(value)
+      return value
+    })
+    expect(new Set(keys).size).toBe(keys.length)
+    return keys.sort()
+  }
+  const keys = await draw()
+  expect(keys.includes(pane ? 'sound-toggle' : 'sound')).toBe(true)
+  for (const id of ids) {
+    for (const prefix of pane ? ['catalog-row:', 'catalog-toggle:'] : ['catalog-button:']) {
+      // A supplied settings entry retains its visibility row, never a HUD action.
+      expect(keys.includes(prefix + id)).toBe(pane || id !== 'settings')
+    }
+  }
+  ids.reverse()
+  expect(await draw()).toEqual(keys)
+})
 
 for (const restart of ['same', 'other', 'root']) test(`late generation never draws or observes: ${restart}`, async () => {
   const h = captured()

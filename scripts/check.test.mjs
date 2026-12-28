@@ -47,6 +47,41 @@ test('use the local CLI for each marketplace source, including paths with spaces
   ])
 })
 
+for (const dir of ['./quick-buttons', './second mod']) {
+  test(`reject TS diagnostics for ${dir} before running that mod`, t => {
+    const root = marketplace(t)
+    const calls = []
+    const execute = (_, args) => {
+      calls.push(args)
+      if (args[1] !== 'validate' || args.at(-1) !== dir) return cli(args)
+      const report = JSON.parse(cli(args))
+      const warning = { path: 'line 1, column 2', message: 'error TS2322: mismatch', code: null }
+      report.contents.push({ file: 'register.tsx', errors: [], warnings: [warning] })
+      return JSON.stringify(report)
+    }
+    assert.throws(() => runChecks(root, execute), /register.tsx.*line 1, column 2.*TS2322/)
+    assert.deepEqual(calls, [
+      ['--version'], ['plugin', 'validate', '--json', '.'],
+      ['plugin', 'validate', '--json', './quick-buttons'],
+      ...(dir === './second mod' ? [
+        ['plugin', 'test', './quick-buttons'], ['plugin', 'validate', '--json', './second mod'],
+      ] : []),
+    ])
+  })
+}
+
+test('author metadata warning allows both mods to run', t => {
+  const tested = []
+  runChecks(marketplace(t), (_, args) => {
+    if (args[1] === 'test') tested.push(args.at(-1))
+    if (args[1] !== 'validate' || args.at(-1) !== './quick-buttons') return cli(args)
+    const report = JSON.parse(cli(args))
+    report.manifest.warnings.push({ path: 'author', message: 'Missing author', code: null })
+    return JSON.stringify(report)
+  })
+  assert.deepEqual(tested, ['./quick-buttons', './second mod'])
+})
+
 test('reject outside paths and linked sources before invoking the CLI', t => {
   const outside = marketplace(t, '../outside')
   const linked = marketplace(t, './linked')

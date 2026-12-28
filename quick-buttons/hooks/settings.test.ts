@@ -154,28 +154,38 @@ test('failed atom publication cannot repeat or roll back a successful write', as
 
 import { refreshSettings } from './register'
 
-test('late initial read cannot replace a completed click', async () => {
-  const h = client(), s = createSettingsSession(), resume = gate(), started = gate()
-  const get = h.store.get
-  h.store.get = async (key, opts) => {
-    const old = await get(key, opts)
-    if (key === 'disabled') {
-      h.store.get = get
-      started.release()
-      await resume.wait
-    }
-    return old
+function holdRead(m: ReturnType<typeof memory>, target: string, fail = false) {
+  const entered = gate(), resume = gate(), get = m.store.get
+  m.store.get = async (key, opts) => {
+    if (key !== target || opts) return get(key, opts)
+    m.store.get = get
+    const snapshot = await get(key)
+    entered.release()
+    await resume.wait
+    if (fail) throw Error('offline')
+    return snapshot
   }
+  return { entered: entered.wait, resume: resume.release }
+}
+
+for (const early of [false, true]) test(`late initial read cannot replace a completed click (before ack: ${early})`, async () => {
+  const h = client(), s = createSettingsSession(), read = holdRead(h, 'disabled')
   const loading = refreshSettings(h.$, s, ui)
-  await started.wait
-  await enqueueSetting(h.$, s, { key: 'disabled', id: 'a' }, ui)
-  resume.release()
-  await loading
+  await read.entered
+  const get = h.store.get, reads: string[] = []
+  h.store.get = async (key, opts) => { reads.push(key); return get(key, opts) }
+  const hold = holdWrite(h), save = enqueueSetting(h.$, s, { key: 'disabled', id: 'a' }, ui)
+  await hold.entered
+  if (early) { read.resume(); await loading }
+  hold.resume()
+  await save
+  if (!early) { read.resume(); await loading }
   expect(h.atoms.disabled).toEqual({ a: true })
+  expect(reads).toEqual(['disabled'])
+  expect(h.notices).toEqual([])
 })
 
-test('late write acknowledgement preserves newer visibility read on reopen', async () => {
-  const m = memory(), a = client(m), b = client(m), s = createSettingsSession()
+function holdAck(m: ReturnType<typeof memory>) {
   const committed = gate(), resume = gate(), set = m.store.set
   m.store.set = async (...args) => {
     m.store.set = set
@@ -184,15 +194,131 @@ test('late write acknowledgement preserves newer visibility read on reopen', asy
     await resume.wait
     return result
   }
+  return { entered: committed.wait, resume: resume.release }
+}
+
+function rejectReads(m: ReturnType<typeof memory>, target: string) {
+  const get = m.store.get
+  m.store.get = async (key, opts) => {
+    if (key === target && !opts) throw Error('offline')
+    return get(key, opts)
+  }
+  return () => { m.store.get = get }
+}
+
+for (const mode of ['success', 'offline', 'opposite']) test(`late write acknowledgement preserves newer visibility read on reopen: ${mode}`, async () => {
+  const m = memory(), a = client(m), b = client(m), s = createSettingsSession(), hold = holdAck(m)
   const first = enqueueSetting(a.$, s, { key: 'disabled', id: 'a' }, ui)
-  await committed.wait
-  await saveSetting(b.$, hide('b'))
+  await hold.entered
+  await saveSetting(b.$, mode === 'opposite' ? hide('a', false) : hide('b'))
   await refreshSettings(a.$, s, ui)
-  expect(a.atoms.disabled).toEqual({ a: true, b: true })
-  resume.release()
+  const expected = mode === 'opposite' ? { a: false } : { a: true, b: true }
+  expect(s.confirmed.disabled).toEqual(expected)
+  if (mode !== 'opposite') expect(a.atoms.disabled).toEqual(expected)
+  if (mode !== 'success') rejectReads(m, 'disabled')
+  hold.resume()
   await first
-  expect(a.atoms.disabled).toEqual({ a: true, b: true })
+  expect(a.atoms.disabled).toEqual(expected)
+  expect(s.confirmed.disabled).toEqual(expected)
+  expect(s.view.disabled).toEqual(m.disk.disabled)
   expect(m.writes).toEqual(['disabled', 'disabled'])
+  expect(a.notices).toEqual(mode === 'success' ? [] : [ui.displayFailed])
+  if (mode === 'offline') {
+    await enqueueSetting(a.$, s, { key: 'disabled', id: 'b' }, ui)
+    expect(m.disk.disabled).toEqual({ a: true, b: false })
+  }
+})
+
+for (const accepted of [true, false]) test(`failed reconciliation after pre-commit refresh (accepted: ${accepted})`, async () => {
+  const h = client(), s = createSettingsSession(), hold = holdWrite(h)
+  const save = enqueueSetting(h.$, s, { key: 'disabled', id: 'a' }, ui)
+  await hold.entered
+  if (accepted) await refreshSettings(h.$, s, ui)
+  const restore = rejectReads(h, 'disabled')
+  if (!accepted) await refreshSettings(h.$, s, ui)
+  hold.resume()
+  await save
+  expect(h.atoms.disabled).toEqual(accepted ? {} : { a: true })
+  expect(h.notices).toEqual([ui.displayFailed])
+  restore()
+  await refreshSettings(h.$, s, ui)
+  expect(h.atoms.disabled).toEqual({ a: true })
+  expect(h.writes).toEqual(['disabled'])
+})
+
+for (const mode of ['late', 'failed', 'accepted', 'next']) test(`superseded reconciliation never waits for a new load: ${mode}`, async () => {
+  const h = client(), s = createSettingsSession(), hold = holdAck(h)
+  const first = enqueueSetting(h.$, s, { key: 'disabled', id: 'a' }, ui)
+  await hold.entered
+  const restore = rejectReads(h, 'disabled')
+  await refreshSettings(h.$, s, ui)
+  restore()
+  const control = holdRead(h, 'disabled', mode === 'failed' || mode === 'accepted')
+  hold.resume()
+  await control.entered
+  await saveSetting(client(h).$, hide('b'))
+  const newer = holdRead(h, 'disabled', mode === 'failed')
+  const loading = refreshSettings(h.$, s, ui)
+  await newer.entered
+  if (mode === 'accepted') { newer.resume(); await loading }
+  if (mode === 'next') Object.assign(h.$, { ui: { toast: () => { throw Error('closed') } } })
+  const next = enqueueSetting(h.$, s, mode === 'next' ? { key: 'disabled', id: 'c' } : { key: 'sound' }, ui)
+  Object.assign(h.$, { config: { set: async () => ({ value: 'fr' }) } })
+  const changing = changeLanguage(h.$, s, 'fr', ui)
+  control.resume()
+  await Promise.all([first, next])
+  expect(await changing).toBe('fr')
+  expect(s.pending.length).toBe(0)
+  const both = { a: true, b: true }
+  const expected = mode === 'next' ? { ...both, c: true } : mode === 'accepted' ? both : { a: true }
+  expect(h.atoms.disabled).toEqual(expected)
+  expect(h.notices).toEqual(mode === 'accepted' || mode === 'next' ? [] : [ui.displayFailed])
+  newer.resume()
+  await loading
+  expect(h.atoms.disabled).toEqual(mode === 'late' ? both : expected)
+  expect(s.confirmed.disabled).toEqual(h.atoms.disabled)
+  expect(h.writes).toEqual(['disabled', 'disabled', mode === 'next' ? 'disabled' : 'sound'])
+})
+
+test('failed reconciliation keeps an external sound toggle', async () => {
+  const h = client(), s = createSettingsSession(), hold = holdAck(h)
+  const first = enqueueSetting(h.$, s, { key: 'sound' }, ui)
+  await hold.entered
+  await saveSetting(client(h).$, { key: 'sound', value: true })
+  await refreshSettings(h.$, s, ui)
+  rejectReads(h, 'sound')
+  hold.resume()
+  await first
+  expect(h.atoms.sound).toBe(true)
+  expect(h.notices).toEqual([ui.displayFailed])
+})
+
+for (const mode of ['failed', 'pending', 'success']) test(`preview requires a verified choice: ${mode}`, async () => {
+  const h = client(), s = createSettingsSession(), hold = holdAck(h), played: string[] = []
+  Object.assign(h.$, {
+    session: { surfaces: async () => ['terminal'], info: async () => ({ platform: 'macos' }) },
+    audio: { play: async ({ asset }: { asset: string }) => { played.push(asset) } },
+  })
+  const pick = (id: string) => enqueueSetting(h.$, s, { key: 'soundChoice', value: id }, ui,
+    { id, file: `assets/${id}.wav` })
+  const first = pick('a')
+  await hold.entered
+  await refreshSettings(h.$, s, ui)
+  const control = holdRead(h, 'soundChoice', mode === 'failed')
+  hold.resume()
+  await control.entered
+  const newer = mode === 'pending' ? holdRead(h, 'soundChoice') : undefined
+  const loading = newer && refreshSettings(h.$, s, ui)
+  await newer?.entered
+  control.resume()
+  await first
+  const initial = mode === 'success' ? ['assets/a.wav'] : []
+  expect(played).toEqual(initial)
+  newer?.resume()
+  await loading
+  expect(played).toEqual(initial)
+  await pick('b')
+  expect(played).toEqual([...initial, 'assets/b.wav'])
 })
 
 test('refresh reconciles two windows and a restart without writing defaults', async () => {
@@ -342,11 +468,72 @@ test('HUD and settings use conditional writes and reload external changes on ope
   const pane = await $.ui.mount({ plugin: 'quick-buttons', component: 'Pane', requestId: 'quick-buttons-settings', surface: 'terminal',
     props: { title: 'Settings', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} } })
   await pane.press({ key: 'sound-toggle' })
-  await pane.press({ key: 'a-toggle' })
+  await pane.press({ key: 'catalog-toggle:a' })
   expect(events).toEqual([])
   expect(conditions).toEqual([0, 1, 1])
   expect(m.disk.sound).toBe(true)
   expect(m.disk.disabled).toEqual({ foreign: true, a: true })
+  await pane.unmount()
+  await hud.unmount()
+})
+
+for (const project of [false, true]) test(`sound action stays distinct from the bell (project: ${project})`, async ($, on) => {
+  const m = memory(), events: string[] = []
+  const data = JSON.stringify({ buttons: [{ id: 'sound', title: 'Send', text: 'Run' }, { id: 'settings', text: 'Wrong' }] })
+  let language = 'en'
+  on('command.register', () => ({ value: { command: 'buttons-config' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('env.get', () => ({ value: '/home' }))
+  on('fs.read', (_, e) => {
+    if (e.path === '/app/.claude/quick-buttons.json') return { value: { base64: btoa(project ? data : '{"buttons":[]}') } }
+    if (e.path === '/home/.claude/quick-buttons.buttons.json' && !project) return { value: data }
+    return { value: '{"buttons":[]}' }
+  })
+  on('fs.list', () => ({ value: [] }))
+  on('config.list', () => ({ value: [{ key: 'quick-buttons.language', label: 'Language', kind: 'choice',
+    provider: { plugin: 'quick-buttons', tier: 'user' }, isLocked: false, value: language }] }))
+  on('store.get', (_, e) => m.store.get(e.key, { isVersioned: true }))
+  on('store.set', async (_, e) => ({ value: await m.store.set(e.key, e.value, { ifVersion: e.ifVersion! }) }))
+  on('clock.now', () => ({ value: 10000000000 }))
+  on('ui.open', (_, e) => { events.push(e.id); return { value: { isPlaced: true } } })
+  on('ui.close', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('prompt.submit', (_, e) => { events.push(e.text); return { text: e.text, origin: e.origin } })
+  await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
+  const hud = await $.ui.mount({ plugin: 'quick-buttons', component: 'AbovePrompt', surface: 'terminal',
+    props: { view: {}, bodyColumns: 100, maxRows: 10, isWorking: false, isCollapsed: false, hasSurvey: false, scroll: { offset: 0, bodyRows: 10 } } })
+  const props = { title: 'Pane', isFocused: true, bodyColumns: 60, placement: 'dock' as const, scroll: { offset: 0, bodyRows: 20 }, view: {} }
+  await hud.press({ key: 'sound' })
+  expect(m.disk.sound).toBe(false)
+  expect(events).toEqual([])
+  await hud.press({ key: 'catalog-button:sound' })
+  if (project) {
+    expect(events).toEqual(['quick-buttons-approval'])
+    const consent = await $.ui.mount({ plugin: 'quick-buttons', component: 'Pane', requestId: 'quick-buttons-approval', surface: 'terminal', props })
+    await consent.press({ key: 'remember' })
+    await consent.unmount()
+    const book = m.disk['buttonPermissions.v1'] as { projects: { grants: { id: string }[] }[] }
+    expect(book.projects[0]?.grants[0]?.id).toBe('sound')
+  }
+  await hud.press({ key: 'catalog-button:sound' })
+  await hud.press({ key: 'settings' })
+  const pane = await $.ui.mount({ plugin: 'quick-buttons', component: 'Pane', requestId: 'quick-buttons-settings', surface: 'terminal', props })
+  await pane.press({ key: 'catalog-toggle:sound' })
+  expect(m.disk.disabled).toEqual({ sound: true })
+  expect(m.disk.sound).toBe(false)
+  language = 'ru'
+  await hud.redraw()
+  await pane.redraw()
+  const visible = async () => !!await hud.find({ type: 'Button', key: 'catalog-button:sound' })
+  expect(await visible()).toBe(false)
+  await pane.press({ key: 'sound-toggle' })
+  expect(m.disk.sound).toBe(true)
+  expect(m.disk.disabled).toEqual({ sound: true })
+  await pane.press({ key: 'catalog-toggle:sound' })
+  await hud.redraw()
+  expect(await visible()).toBe(true)
+  if (project) await pane.press({ key: 'reset-project' })
+  expect(events).toEqual([...(project ? ['quick-buttons-approval'] : []), 'Run', 'Run', 'quick-buttons-settings'])
   await pane.unmount()
   await hud.unmount()
 })
