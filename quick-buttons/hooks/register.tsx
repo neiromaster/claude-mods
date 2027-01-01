@@ -589,6 +589,8 @@ export function chooseSound(choices: SoundChoice[], want: string): SoundChoice |
 type Route = 'skip' | 'engine' | 'linux' | 'windows' | 'wsl'
 type Playback = 'done' | 'skipped' | 'failed'
 type Current = () => boolean
+// Sample live state asynchronously, then validate the snapshot at handoff.
+type CanStart = () => Promise<Current>
 
 export async function audioRoute($: EngineInterface): Promise<Route> {
   try {
@@ -605,8 +607,10 @@ export async function audioRoute($: EngineInterface): Promise<Route> {
   return 'engine'
 }
 
-export async function playEngine($: EngineInterface, choice: SoundChoice, current: Current): Promise<Playback> {
+export async function playEngine($: EngineInterface, choice: SoundChoice, current: Current, canStart?: CanStart): Promise<Playback> {
   if (!current()) return 'skipped'
+  const ready = canStart && await canStart()
+  if (!current() || (ready && !ready())) return 'skipped'
   try {
     await $.audio.play({ asset: choice.file })
     return 'done' // The engine may also have skipped the clip. Never retry it.
@@ -614,9 +618,11 @@ export async function playEngine($: EngineInterface, choice: SoundChoice, curren
 }
 
 const AUDIO_LIMIT_MS = 8000
-type RunContext = { deadline: number; current: Current }
+type RunContext = { deadline: number; current: Current; canStart?: CanStart; onUnopened?: () => void }
 
-async function runAudio($: EngineInterface, ctx: RunContext, argv: string[] | ((ms: number) => string[])) {
+async function runAudio($: EngineInterface, ctx: RunContext, argv: string[] | ((ms: number) => string[]), isProbe = false) {
+  if (!ctx.current()) return undefined
+  const ready = !isProbe && ctx.canStart && await ctx.canStart()
   // Preparing the encoded script can consume the last of the budget.
   if (typeof argv === 'function') {
     const remaining = Math.min(AUDIO_LIMIT_MS, ctx.deadline - await $.clock.now())
@@ -627,6 +633,7 @@ async function runAudio($: EngineInterface, ctx: RunContext, argv: string[] | ((
   const timeoutMs = Math.min(AUDIO_LIMIT_MS, ctx.deadline - await $.clock.now())
   if (!ctx.current()) return undefined
   if (!(timeoutMs > 0)) throw Error('Audio deadline reached')
+  if (ready && !ready()) return undefined
   return $.process.run(argv, { cwd: $.plugin.root, timeoutMs })
 }
 
@@ -636,7 +643,7 @@ export async function playLinux($: EngineInterface, choice: SoundChoice, ctx: Ru
     : ['ffplay', 'mpv', 'pw-play', 'paplay']
   // Probe only. Neither the asset path nor the probe's output becomes shell code.
   const probe = await runAudio($, ctx, ['sh', '-c',
-    'for p do if command -v "$p" >/dev/null 2>&1; then printf "%s\\n" "$p"; fi; done', 'sh', ...candidates])
+    'for p do if command -v "$p" >/dev/null 2>&1; then printf "%s\\n" "$p"; fi; done', 'sh', ...candidates], true)
   if (!probe) return 'skipped'
   if (probe.exitCode !== 0 || probe.isStdoutTruncated) return 'failed'
   const available = new Set(probe.stdout.split('\n'))
@@ -718,13 +725,15 @@ exit $state.code`
 }
 
 async function playWsl($: EngineInterface, choice: SoundChoice, ctx: RunContext): Promise<Playback> {
-  const converted = await runAudio($, ctx, ['wslpath', '-w', `${$.plugin.root}/${choice.file}`])
+  const converted = await runAudio($, ctx, ['wslpath', '-w', `${$.plugin.root}/${choice.file}`], true)
   if (!converted) return 'skipped'
   const path = converted.stdout.replace(/\r?\n$/, '')
   const absolute = /^(?:[a-z]:\\|\\\\[^\\/]+\\[^\\/]+\\).+/i.test(path)
   if (converted.exitCode === 0 && !converted.isStdoutTruncated && absolute && !/[\x00-\x1f\x7f]/.test(path)) {
     const result = await playMedia($, path, true, ctx)
     if (result !== 'unopened') return result
+    // This result proves Play was never called; a deferred fallback is safe to retry.
+    ctx.onUnopened?.()
   }
   // SystemSound.Play is asynchronous. Keep the interop process alive briefly.
   const fallback = await runAudio($, ctx, ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
@@ -732,12 +741,12 @@ async function playWsl($: EngineInterface, choice: SoundChoice, ctx: RunContext)
   return !fallback ? 'skipped' : fallback.exitCode === 0 ? 'done' : 'failed'
 }
 
-export async function playSound($: EngineInterface, choice: SoundChoice, current: Current): Promise<Playback> {
+export async function playSound($: EngineInterface, choice: SoundChoice, current: Current, canStart?: CanStart, onUnopened?: () => void): Promise<Playback> {
   try {
     const route = await audioRoute($)
     if (route === 'skip' || !current()) return 'skipped'
-    if (route === 'engine') return await playEngine($, choice, current)
-    const ctx = { deadline: await $.clock.now() + AUDIO_LIMIT_MS, current }
+    if (route === 'engine') return await playEngine($, choice, current, canStart)
+    const ctx = { deadline: await $.clock.now() + AUDIO_LIMIT_MS, current, canStart, onUnopened }
     if (route === 'linux') return await playLinux($, choice, ctx)
     if (route === 'wsl') return await playWsl($, choice, ctx)
     const path = `${$.plugin.root}/${choice.file}`.replace(/\//g, '\\')
@@ -1059,6 +1068,16 @@ async function openSettings($: EngineInterface, ui: UiStrings, settings: Setting
 
 // ---- Registration ----
 
+async function notifySound($: EngineInterface, current: Current, canStart?: CanStart, onUnopened?: () => void) {
+  try {
+    if (!current() || !(await read($, soundAtom) ?? true)) return
+    const choices = await listSoundChoices($)
+    const want = (await read($, soundChoiceAtom)) ?? DEFAULT_SOUND_ID
+    const choice = chooseSound(choices, want)
+    if (choice && current()) await playSound($, choice, current, canStart, onUnopened)
+  } catch { /* Optional audio must not interrupt a turn or dialog. */ }
+}
+
 export const register: Register = (on, options) => {
   const permissions = permissionSession()
   const settings = createSettingsSession()
@@ -1082,22 +1101,90 @@ export const register: Register = (on, options) => {
     }
   }
 
-  // Ring for the main loop's turn only (e.agentId is absent there): subagent
-  // and nested-loop ends also raise this event. Skipped: aborted turns (the
-  // person interrupted, so they are present) and turns under the threshold.
-  on('turn.complete', async ($, e, next) => {
-    try {
-      if (!e.agentId && !e.isAborted && e.durationMs >= SOUND_MIN_MS && (await read($, soundAtom) ?? true)) {
-        const choices = await listSoundChoices($)
-        const want = (await read($, soundChoiceAtom)) ?? DEFAULT_SOUND_ID
-        const choice = chooseSound(choices, want)
-        if (choice) await playSound($, choice, () => true)
+  let pendingCompletion = false
+  let soundGeneration = 0
+  let requestGeneration = 0
+  let backgroundGeneration = 0
+  let mainTurn: { id: string; startedAt?: number } | undefined
+  let dialogs = new Map<string, boolean>()
+
+  function discardCompletion() {
+    requestGeneration++
+    pendingCompletion = false
+  }
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      soundGeneration++
+      if (e.text) discardCompletion()
+      const turn: NonNullable<typeof mainTurn> = mainTurn = { id: e.turnId }
+      try { turn.startedAt = await $.clock.now() } catch { /* No clock means no dialog sound. */ }
+    } else backgroundGeneration++
+    return next(e)
+  })
+
+  on('turn.complete', (_, e, next) => {
+    if (e.agentId === undefined && (!mainTurn || mainTurn.id === e.turnId)) {
+      mainTurn = undefined
+      if (e.isAborted) discardCompletion()
+      else if (e.durationMs >= SOUND_MIN_MS) pendingCompletion = true
+    }
+    return next(e)
+  })
+
+  // Claude Code remains busy while background agents run. Claim the pending
+  // sound before awaiting settings so concurrent idle events cannot replay it.
+  on('session.state', async ($, e, next) => {
+    if (e.status === 'idle' && !mainTurn && pendingCompletion) {
+      pendingCompletion = false
+      const generation = soundGeneration
+      const request = requestGeneration
+      const current = () => generation === soundGeneration && request === requestGeneration
+      let handedOff = false
+      let deferred = false
+      await notifySound($, current, async () => {
+        const background = backgroundGeneration
+        const { state } = await $.session.info()
+        return () => {
+          deferred = background !== backgroundGeneration || (state !== undefined && state.status !== 'idle')
+          if (deferred) return false
+          handedOff = true
+          return true
+        }
+      }, () => { handedOff = false })
+      // A short automatic continuation can invalidate this attempt without
+      // replacing the request that earned the notification.
+      if (!handedOff && request === requestGeneration && (deferred || !current())) pendingCompletion = true
+    }
+    return next(e)
+  })
+
+  on('tool.call', { tool: 'AskUserQuestion' }, async (_, e, next) => {
+    const sessionDialogs = dialogs
+    try { return await next(e) }
+    finally { if (e.tool_use_id) sessionDialogs.set(e.tool_use_id, false) }
+  })
+
+  on('ui.render', { component: 'AskUserQuestion' }, ($, e, next) => {
+    const turn = mainTurn
+    const id = e.props?.tool_use_id ?? e.requestId
+    if (turn && id && !dialogs.has(id)) {
+      dialogs.set(id, true)
+      const startedAt = turn.startedAt
+      if (startedAt !== undefined) {
+        void $.clock.now().then(now => {
+          if (now - startedAt >= SOUND_MIN_MS) return notifySound($, () => mainTurn === turn && dialogs.get(id) === true)
+        }).catch(() => { /* Keep rendering if the clock is unavailable. */ })
       }
-    } catch { /* An optional notification must not interrupt the turn. */ }
+    }
     return next(e)
   })
 
   on('session.start', async ($, e, next) => {
+    soundGeneration++
+    discardCompletion()
+    mainTurn = undefined
+    dialogs = new Map()
     // The project directory anchors the command trust gate: project-layer
     // buttons may only dispatch commands the project itself defines.
     settings.paneGeneration++

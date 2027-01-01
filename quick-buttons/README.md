@@ -250,11 +250,17 @@ edit the source files, not the installed plugin cache:
 
 ## Completion sound
 
-The bell and the settings switch control notifications for main-session
-turns lasting at least five seconds. Aborted turns and subagent completions
-don't ring. Selecting a sound previews it after a verified save, even when
-notifications are off. A newer choice supersedes an older preview. Playback
-errors in the picker leave the saved choice intact; automatic failures are silent.
+The bell and the settings switch control both automatic notifications:
+
+- A question dialog rings once if it opens at least five seconds into the
+  main turn, even if subagents are still working.
+- A main turn lasting at least five seconds rings once the session is idle,
+  after any background subagents finish. Aborted turns and individual
+  subagent completions don't ring.
+
+Selecting a sound previews it after a verified save, even when notifications
+are off. A newer choice supersedes an older preview. Playback errors in the
+picker leave the saved choice intact; automatic failures are silent.
 
 **Attention signal** (`attention.wav`) is the default, not a startup sound.
 You can also choose Celesta, Doorbell, Grand piano, Rising chime or Vibraphone.

@@ -241,12 +241,222 @@ import { register } from './register'
 
 type Turn = ($: EngineInterface, event: { durationMs: number; isAborted?: boolean; agentId?: string },
   next: () => Promise<string>) => Promise<string>
-function turnHandler() {
-  let turn!: Turn
-  register(((name: string, handler: Turn) => {
-    if (name === 'turn.complete') turn = handler
+function soundHooks() {
+  type Event = string | { component?: string; tool?: string }
+  type Handler = ($: EngineInterface, event: object, next: () => Promise<string>) => Promise<string>
+  const hooks = new Map<string, Handler>()
+  register(((name: string, match: Event | Handler, hook?: Handler) => {
+    if (typeof match === 'function') hooks.set(name, match)
+    else if (typeof match === 'object' && hook) hooks.set(`${name}:${match.component ?? match.tool}`, hook)
   }) as unknown as Parameters<typeof register>[0], {})
-  return turn
+  return ($: EngineInterface, name: string, event: object, next = async () => 'forwarded') =>
+    hooks.get(name)?.($, event, next) ?? next()
+}
+
+function soundHost(platform = 'macos') {
+  const h = host(platform)
+  const settings = { enabled: true }
+  Object.assign(h.$, {
+    state: { get: async ({ key }: { key: string }) => ({ version: 1, value: key === 'sound' ? settings.enabled : 'bell' }) },
+    fs: { list: async () => ['bell.mp3'] },
+  })
+  const dispatch = soundHooks()
+  return { ...h, settings, emit: (name: string, event: object) => dispatch(h.$, name, event) }
+}
+
+const mainEnd = { turnId: 'main', answer: 'Что выбрать?', durationMs: 5000, isAborted: false, reason: 'answer' }
+
+test('completion waits for idle and short follow-ups do not ring or discard the notification', async () => {
+  const h = soundHost()
+  await h.emit('turn.start', { turnId: 'main', text: 'Start' })
+  await h.emit('session.state', { status: 'busy' })
+  await h.emit('turn.complete', mainEnd)
+  expect(h.audio).toEqual([])
+  await h.emit('session.state', { status: 'waiting', waitingFor: 'input needed' })
+  await h.emit('turn.complete', { ...mainEnd, agentId: 'worker' })
+  await h.emit('turn.start', { turnId: 'follow-up', text: '' })
+  await h.emit('turn.complete', { ...mainEnd, turnId: 'follow-up', durationMs: 4999 })
+  expect(h.audio).toEqual([])
+  await h.emit('session.state', { status: 'idle' })
+  await h.emit('session.state', { status: 'idle' })
+  expect(h.audio).toEqual(['assets/bell.mp3'])
+})
+
+test('a busy session rings once per question dialog only at or after 5000 ms', async () => {
+  const h = soundHost()
+  await h.emit('turn.start', { turnId: 'main', text: 'Start' })
+  await h.emit('session.state', { status: 'busy' })
+  const render = (requestId: string, surface = 'terminal') => h.emit('ui.render:AskUserQuestion', { requestId, surface })
+  h.state.now = 4999
+  expect(await render('early')).toBe('forwarded')
+  h.state.now = 5000
+  await render('early', 'desktop')
+  await render('on-time')
+  await render('on-time', 'desktop')
+  // Playback is detached from rendering. Let the mock engine calls settle.
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(h.audio).toEqual(['assets/bell.mp3'])
+  await render('another')
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(h.audio).toEqual(['assets/bell.mp3', 'assets/bell.mp3'])
+  h.settings.enabled = false
+  await render('muted')
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(h.audio).toEqual(['assets/bell.mp3', 'assets/bell.mp3'])
+})
+
+for (const restart of [false, true]) test(`completion audio is cancelled during discovery: restart=${restart}`, async () => {
+  const h = soundHost(), entered = gate(), resume = gate()
+  Object.assign(h.$, {
+    command: { register: async () => ({}) },
+    fs: { list: async () => { entered.release(); await resume.wait; return ['bell.mp3'] } },
+  })
+  await h.emit('turn.complete', mainEnd)
+  const playback = h.emit('session.state', { status: 'idle' })
+  await Promise.race([entered.wait, playback])
+  if (restart) await h.emit('session.start', { cwd: '/next' })
+  else await h.emit('turn.start', { turnId: 'next', text: 'Next' })
+  resume.release()
+  await playback
+  expect(h.audio).toEqual([])
+})
+
+test('completion waits again if a subagent starts during sound discovery', async () => {
+  const h = soundHost(), entered = gate(), resume = gate()
+  let busy = false
+  h.session.info = async () => ({ platform: 'macos', state: { status: busy ? 'busy' : 'idle' } })
+  Object.assign(h.$, { fs: { list: async () => { entered.release(); await resume.wait; return ['bell.mp3'] } } })
+  await h.emit('turn.complete', mainEnd)
+  const playback = h.emit('session.state', { status: 'idle' })
+  await Promise.race([entered.wait, playback])
+  busy = true
+  await h.emit('turn.start', { turnId: 'worker-turn', text: 'Work', agentId: 'worker' })
+  resume.release()
+  await playback
+  expect(h.audio).toEqual([])
+  busy = false
+  await h.emit('session.state', { status: 'idle' })
+  expect(h.audio).toEqual(['assets/bell.mp3'])
+})
+
+test('a short automatic follow-up preserves completion eligibility during discovery', async () => {
+  const h = soundHost(), entered = gate(), resume = gate()
+  Object.assign(h.$, { fs: { list: async () => { entered.release(); await resume.wait; return ['bell.mp3'] } } })
+  await h.emit('turn.complete', mainEnd)
+  const playback = h.emit('session.state', { status: 'idle' })
+  await Promise.race([entered.wait, playback])
+  await h.emit('turn.start', { turnId: 'auto', text: '' })
+  await h.emit('turn.complete', { ...mainEnd, turnId: 'auto', durationMs: 4999 })
+  resume.release()
+  await playback
+  expect(h.audio).toEqual([])
+  await h.emit('session.state', { status: 'idle' })
+  expect(h.audio).toEqual(['assets/bell.mp3'])
+})
+
+for (const platform of ['linux', 'wsl']) test(`${platform} rechecks idle after player discovery`, async () => {
+  const h = soundHost(platform), entered = gate(), resume = gate()
+  h.session.info = async () => ({ platform, state: { status: 'idle' } })
+  h.replies.push(async () => { entered.release(); await resume.wait; return platform === 'linux' ? exit('mpg123') : await converted() }, async () => exit())
+  await h.emit('turn.complete', mainEnd)
+  const playback = h.emit('session.state', { status: 'idle' })
+  await Promise.race([entered.wait, playback])
+  await h.emit('turn.start', { turnId: 'worker-turn', text: 'Work', agentId: 'worker' })
+  await h.emit('turn.complete', { ...mainEnd, turnId: 'worker-turn', agentId: 'worker' })
+  resume.release()
+  await playback
+  expect(h.argv.map(a => a[0])).toEqual(platform === 'linux' ? ['sh', 'mpg123'] : ['wslpath', 'powershell.exe'])
+})
+
+for (const confirmed of [true, false]) test(`WSL retries interrupted completion only after a confirmed unopened clip: ${confirmed}`, async () => {
+  const h = soundHost('wsl'), entered = gate(), resume = gate()
+  let busy = false
+  h.session.info = async () => ({ platform: 'wsl', state: { status: busy ? 'busy' : 'idle' } })
+  h.replies.push(converted, async () => {
+    entered.release()
+    await resume.wait
+    return confirmed ? unopened() : exit('', 1)
+  }, converted, async () => exit())
+  await h.emit('turn.complete', mainEnd)
+  const playback = h.emit('session.state', { status: 'idle' })
+  await Promise.race([entered.wait, playback])
+  busy = true
+  await h.emit('turn.start', { turnId: 'worker-turn', text: 'Work', agentId: 'worker' })
+  resume.release()
+  await playback
+  expect(h.argv.map(a => a[0])).toEqual(['wslpath', 'powershell.exe'])
+  busy = false
+  await h.emit('turn.complete', { ...mainEnd, turnId: 'worker-turn', agentId: 'worker' })
+  await h.emit('session.state', { status: 'idle' })
+  await h.emit('session.state', { status: 'idle' })
+  expect(h.argv.map(a => a[0])).toEqual(confirmed
+    ? ['wslpath', 'powershell.exe', 'wslpath', 'powershell.exe']
+    : ['wslpath', 'powershell.exe'])
+})
+
+test('idle validation cannot launch a player after its deadline', async () => {
+  const h = soundHost('windows')
+  let infoCalls = 0
+  h.session.info = async () => {
+    if (++infoCalls === 2) h.state.now = 8001
+    return { platform: 'windows', state: { status: 'idle' } }
+  }
+  h.replies.push(async () => exit())
+  await h.emit('turn.complete', mainEnd)
+  await h.emit('session.state', { status: 'idle' })
+  expect(h.argv).toEqual([])
+})
+
+test('a new user prompt discards completion eligibility from the previous request', async () => {
+  const h = soundHost()
+  await h.emit('turn.complete', mainEnd)
+  await h.emit('turn.start', { turnId: 'new', text: 'New request' })
+  await h.emit('turn.complete', { ...mainEnd, turnId: 'new', durationMs: 4999 })
+  await h.emit('session.state', { status: 'idle' })
+  expect(h.audio).toEqual([])
+})
+
+test('answering a dialog cancels its pending sound without ending the main turn', async () => {
+  const h = soundHost(), entered = gate(), resume = gate()
+  Object.assign(h.$, { fs: { list: async () => { entered.release(); await resume.wait; return ['bell.mp3'] } } })
+  await h.emit('turn.start', { turnId: 'main', text: 'Start' })
+  h.state.now = 5000
+  await h.emit('ui.render:AskUserQuestion', { requestId: 'ask' })
+  await entered.wait
+  expect(await h.emit('tool.call:AskUserQuestion', { tool_use_id: 'ask' })).toBe('forwarded')
+  resume.release()
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(h.audio).toEqual([])
+})
+
+test('engine harness can play a question sound without replacing the dialog', async ($, on) => {
+  let now = 0
+  const played: string[] = [], playbackStarted = gate()
+  on('clock.now', () => ({ value: now }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.surfaces', () => ({ value: ['desktop'] }))
+  on('fs.list', () => ({ value: [{ name: 'attention.wav', kind: 'file', size: 1, mtimeMs: 0, isLink: false }] }))
+  on('audio.play', (_, e) => {
+    if (e.clip.asset) played.push(e.clip.asset)
+    playbackStarted.release()
+    return { value: undefined }
+  })
+  await $.turn.start({ turnId: 'main', text: 'Start' })
+  now = 5000
+  const dialog = await $.ui.mount({ plugin: 'quick-buttons', component: 'AskUserQuestion', surface: 'terminal', requestId: 'ask',
+    props: { tool: 'AskUserQuestion', questions: [], tool_use_id: 'ask' } })
+  await playbackStarted.wait
+  expect(played).toEqual(['assets/attention.wav'])
+  await dialog.unmount()
+})
+
+function turnHandler(): Turn {
+  const dispatch = soundHooks()
+  return async ($, event, next) => {
+    const result = await dispatch($, 'turn.complete', event, next).catch((e: Error) => e.message)
+    await dispatch($, 'session.state', { status: 'idle' })
+    return result
+  }
 }
 
 test('turn delegates exactly once even on audio and state errors', async () => {
