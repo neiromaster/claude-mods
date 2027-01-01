@@ -616,8 +616,10 @@ test('upgrade preserves muted sound, visibility and language', { options: { lang
   on('ui.open', (_, e) => { opened.push(e.id); return { value: { isPlaced: true } } })
   on('audio.play', (_, e) => { played.push(e.clip.asset); return { value: undefined } })
   on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('session.state', (_, e) => ({ status: e.status }))
   await $.session.start({ cwd: '/app', surface: 'terminal', isInteractive: true })
   await $.turn.complete({ turnId: 'done', answer: '', durationMs: 6000, isAborted: false, reason: 'answer' })
+  await $.session.state({ status: 'idle' })
   const hud = await $.ui.mount({ plugin: 'quick-buttons', component: 'AbovePrompt', surface: 'terminal',
     props: { view: {}, bodyColumns: 100, maxRows: 10, isWorking: false, isCollapsed: false, hasSurvey: false, scroll: { offset: 0, bodyRows: 10 } } })
   expect(!!await hud.find({ type: 'Button', key: 'catalog-button:b' })).toBe(true)
