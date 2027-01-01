@@ -1,5 +1,11 @@
 # Quick Buttons changelog
 
+## 2.0.1
+
+- Quick Buttons plays one completion sound once the main agent and all subagents
+  are done. A question dialog can still play a sound while subagents are active.
+  Both signals require at least five seconds from the start of the main turn.
+
 ## 2.0.0
 
 ### Before upgrading from 1.9.3

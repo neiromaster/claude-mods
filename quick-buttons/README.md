@@ -22,8 +22,9 @@ claude plugin install quick-buttons --marketplace neiromaster/claude-mods
 
 ## Update
 
-Read the [2.0.0 migration notes](CHANGELOG.md) first, especially if your project
-uses slash commands. For a user-scope installation from the Git marketplace:
+If you're updating from 1.9.3 or older, read the [2.0.0 migration notes](CHANGELOG.md#200)
+first, especially if your project uses slash commands. For a user-scope installation
+from the Git marketplace:
 
 ```sh
 claude plugin marketplace update claude-mods
@@ -32,7 +33,7 @@ claude plugin list
 ```
 
 Use the same scope as the installation (`project` or `local` if applicable).
-Check that `quick-buttons@claude-mods` shows version `2.0.0` and restart Claude
+Check that `quick-buttons@claude-mods` shows version `2.0.1` and restart Claude
 Code. Updating the marketplace alone refreshes the catalog, not the installed
 code. You don't need to delete the cache or copy settings by hand.
 

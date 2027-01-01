@@ -19,10 +19,10 @@ GitHub Actions runs the same commands for pull requests targeting `main` and pus
 
 The check fails on TypeScript errors reported as warnings by `claude plugin validate`, even when the CLI exits successfully. It does not run a separate `tsc` check. Metadata warnings such as a missing author or icon remain visible but don't block the job.
 
-## Verify the Quick Buttons 2.0.0 upgrade
+## Verify the Quick Buttons upgrade
 
 After `npm ci`, run `node scripts/check-upgrade.mjs` in a trusted checkout
-with full Git history (including `9f0ffd3` and `b1d4583`). This separate release
+with full Git history (including `9f0ffd3`, `b1d4583` and `7cbf7cd`). This separate release
 check requires `sandbox-exec` on macOS or `unshare` with user and network
 namespaces enabled on Linux. Use an unmanaged test machine. Temporary profiles
 do not isolate machine policy. The check stops if it detects local managed
