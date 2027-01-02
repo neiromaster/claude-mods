@@ -1107,6 +1107,7 @@ export const register: Register = (on, options) => {
   let backgroundGeneration = 0
   let mainTurn: { id: string; startedAt?: number } | undefined
   let dialogs = new Map<string, boolean>()
+  let permissionPrompts = new Set<string>()
 
   function discardCompletion() {
     requestGeneration++
@@ -1180,11 +1181,24 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // Ask is the actual terminal permission prompt, including forwarded asks.
+  // It can block a subagent even when the main turn has already ended.
+  on('ui.render', { component: 'Ask' }, ($, e, next) => {
+    const id = e.props?.tool_use_id || e.requestId
+    const seen = permissionPrompts
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      void notifySound($, () => permissionPrompts === seen)
+    }
+    return next(e)
+  })
+
   on('session.start', async ($, e, next) => {
     soundGeneration++
     discardCompletion()
     mainTurn = undefined
     dialogs = new Map()
+    permissionPrompts = new Set()
     // The project directory anchors the command trust gate: project-layer
     // buttons may only dispatch commands the project itself defines.
     settings.paneGeneration++

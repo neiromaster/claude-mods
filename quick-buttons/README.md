@@ -251,8 +251,11 @@ edit the source files, not the installed plugin cache:
 
 ## Completion sound
 
-The bell and the settings switch control both automatic notifications:
+The bell and the settings switch control all automatic sounds:
 
+- A permission prompt shown in the terminal beside the transcript rings once
+  as soon as it appears, including requests forwarded from a subagent.
+  Fullscreen prompts shown without the transcript aren't exposed to this mod.
 - A question dialog rings once if it opens at least five seconds into the
   main turn, even if subagents are still working.
 - A main turn lasting at least five seconds rings once the session is idle,
