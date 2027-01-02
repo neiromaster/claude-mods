@@ -75,7 +75,8 @@ export function assertInstalled(profile, version, files, listing) {
 
 const original = '9f0ffd33749bd4f47ba4f52acbef69ad23f83fb7'
 const unchanged = 'b1d4583e1f34a66cb95aff20240c4b5de252dd4e'
-const previousRelease = '7cbf7cdae876057e24070be702a0081ff8a2556c'
+const release200 = '7cbf7cdae876057e24070be702a0081ff8a2556c'
+const release201 = '60e2d5fde50745d928dcb5c23f8a74590b965c70'
 const fixtureUrl = 'https://example.invalid/fixture.git'
 
 function put(file, bytes) {
@@ -177,7 +178,6 @@ export function runUpgrade(root = dirname(import.meta.dirname)) {
   withFixture(root, ({ cli, env, market }) => {
     const old = readRevision(root, original, env)
     const control = readRevision(root, unchanged, env)
-    const previous = readRevision(root, previousRelease, env)
     const candidate = readCandidate(root)
     market.advance(old)
     const user = market.profile('user')
@@ -207,22 +207,28 @@ export function runUpgrade(root = dirname(import.meta.dirname)) {
     assertInstalled(profile, '1.9.3', old, plugin('list', '--json'))
     console.log('Same version: marketplace advanced, installed bytes stayed unchanged')
 
-    market.advance(previous)
-    update('1.9.3', '2.0.0')
-    assertInstalled(profile, '2.0.0', previous, plugin('list', '--json'))
-    console.log('Upgraded 1.9.3 → 2.0.0 and verified installed files')
+    for (const [before, after, revision] of [
+      ['1.9.3', '2.0.0', release200],
+      ['2.0.0', '2.0.1', release201],
+    ]) {
+      const files = readRevision(root, revision, env)
+      market.advance(files)
+      update(before, after)
+      assertInstalled(profile, after, files, plugin('list', '--json'))
+      console.log(`Upgraded ${before} → ${after} and verified installed files`)
+    }
 
     market.advance(candidate)
-    update('2.0.0', '2.0.1')
-    plugin('validate', '--json', assertInstalled(profile, '2.0.1', candidate, plugin('list', '--json')))
-    console.log('Upgraded 2.0.0 → 2.0.1 and validated installed files')
-    update('2.0.1', '2.0.1')
-    assertInstalled(profile, '2.0.1', candidate, plugin('list', '--json'))
+    update('2.0.1', '2.0.2')
+    plugin('validate', '--json', assertInstalled(profile, '2.0.2', candidate, plugin('list', '--json')))
+    console.log('Upgraded 2.0.1 → 2.0.2 and validated installed files')
+    update('2.0.2', '2.0.2')
+    assertInstalled(profile, '2.0.2', candidate, plugin('list', '--json'))
     console.log('Repeat update: up to date')
 
     const fresh = market.profile('fresh')
     const clean = install(cli, fresh)
-    clean('validate', '--json', assertInstalled(fresh.CLAUDE_CONFIG_DIR, '2.0.1', candidate, clean('list', '--json')))
+    clean('validate', '--json', assertInstalled(fresh.CLAUDE_CONFIG_DIR, '2.0.2', candidate, clean('list', '--json')))
     console.log('Fresh installation matches candidate')
   })
 }
