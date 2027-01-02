@@ -305,6 +305,58 @@ test('a busy session rings once per question dialog only at or after 5000 ms', a
   expect(h.audio).toEqual(['assets/bell.mp3', 'assets/bell.mp3'])
 })
 
+const permissionPrompt = (requestId: string, toolUseId: string) => ({
+  requestId, surface: 'terminal', props: { tool: 'Bash', input: { command: 'pwd' }, tool_use_id: toolUseId },
+})
+
+test('terminal permission prompts ring without a main turn and only once per tool call', async () => {
+  const h = soundHost()
+  await h.emit('turn.start', { turnId: 'worker-turn', text: 'Work', agentId: 'worker' })
+  expect(await h.emit('ui.render:Ask', permissionPrompt('first', 'tool-1'))).toBe('forwarded')
+  await h.emit('ui.render:Ask', permissionPrompt('redraw', 'tool-1'))
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(h.audio).toEqual(['assets/bell.mp3'])
+
+  await h.emit('ui.render:Ask', permissionPrompt('second', 'tool-2'))
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(h.audio).toEqual(['assets/bell.mp3', 'assets/bell.mp3'])
+})
+
+test('muting silences a permission prompt and unmuting does not replay its redraw', async () => {
+  const h = soundHost()
+  const prompt = permissionPrompt('first', 'tool-1')
+  h.settings.enabled = false
+  await h.emit('ui.render:Ask', prompt)
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(h.audio).toEqual([])
+  h.settings.enabled = true
+  await h.emit('ui.render:Ask', prompt)
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(h.audio).toEqual([])
+})
+
+test('a reset drops pending permission audio and lets the new session use the same ID', async () => {
+  const h = soundHost(), entered = gate(), resume = gate()
+  let first = true
+  Object.assign(h.$, {
+    command: { register: async () => ({}) },
+    fs: { list: async () => {
+      if (first) { first = false; entered.release(); await resume.wait }
+      return ['bell.mp3']
+    } },
+  })
+  const prompt = permissionPrompt('first', 'tool-1')
+  expect(await h.emit('ui.render:Ask', prompt)).toBe('forwarded')
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(first).toBe(false)
+  await entered.wait
+  await h.emit('session.start', { cwd: '/next' })
+  await h.emit('ui.render:Ask', prompt)
+  resume.release()
+  for (let i = 0; i < 24; i++) await Promise.resolve()
+  expect(h.audio).toEqual(['assets/bell.mp3'])
+})
+
 for (const restart of [false, true]) test(`completion audio is cancelled during discovery: restart=${restart}`, async () => {
   const h = soundHost(), entered = gate(), resume = gate()
   Object.assign(h.$, {
@@ -448,6 +500,22 @@ test('engine harness can play a question sound without replacing the dialog', as
   await playbackStarted.wait
   expect(played).toEqual(['assets/attention.wav'])
   await dialog.unmount()
+})
+
+test('engine harness renders a permission prompt and plays the existing sound', async ($, on) => {
+  const played: string[] = [], playbackStarted = gate()
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.info', () => ({ value: { platform: 'macos', transcriptPath: '' } }))
+  on('fs.list', () => ({ value: [{ name: 'attention.wav', kind: 'file', size: 1, mtimeMs: 0, isLink: false }] }))
+  on('audio.play', (_, e) => {
+    if (e.clip.asset) played.push(e.clip.asset)
+    playbackStarted.release()
+    return { value: undefined }
+  })
+  const prompt = await $.ui.mount({ plugin: 'quick-buttons', component: 'Ask', ...permissionPrompt('permission', 'tool-1'), surface: 'terminal' })
+  await playbackStarted.wait
+  expect(played).toEqual(['assets/attention.wav'])
+  await prompt.unmount()
 })
 
 function turnHandler(): Turn {
