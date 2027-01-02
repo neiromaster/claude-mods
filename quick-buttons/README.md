@@ -33,7 +33,7 @@ claude plugin list
 ```
 
 Use the same scope as the installation (`project` or `local` if applicable).
-Check that `quick-buttons@claude-mods` shows version `2.0.1` and restart Claude
+Check that `quick-buttons@claude-mods` shows version `2.0.2` and restart Claude
 Code. Updating the marketplace alone refreshes the catalog, not the installed
 code. You don't need to delete the cache or copy settings by hand.
 

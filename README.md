@@ -22,8 +22,8 @@ The check fails on TypeScript errors reported as warnings by `claude plugin vali
 ## Verify the Quick Buttons upgrade
 
 After `npm ci`, run `node scripts/check-upgrade.mjs` in a trusted checkout
-with full Git history (including `9f0ffd3`, `b1d4583` and `7cbf7cd`). This separate release
-check requires `sandbox-exec` on macOS or `unshare` with user and network
+with full Git history (including `9f0ffd3`, `b1d4583`, `7cbf7cd` and `60e2d5f`).
+This separate release check requires `sandbox-exec` on macOS or `unshare` with user and network
 namespaces enabled on Linux. Use an unmanaged test machine. Temporary profiles
 do not isolate machine policy. The check stops if it detects local managed
 settings files or cannot start the sandbox. It never disables policy.

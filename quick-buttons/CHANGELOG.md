@@ -1,5 +1,12 @@
 # Quick Buttons changelog
 
+## 2.0.2
+
+- Tool permission prompts shown alongside the terminal transcript now play one
+  sound as soon as they appear, including requests forwarded from a subagent in
+  auto mode. The bell still controls whether the sound plays; permission
+  decisions are unchanged.
+
 ## 2.0.1
 
 - Quick Buttons plays one completion sound once the main agent and all subagents
